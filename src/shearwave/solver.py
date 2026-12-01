@@ -17,11 +17,13 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
 try:
+    import jax
     import jax.numpy as jnp
     from jax import jit, lax
 
     _HAS_JAX = True
 except Exception:  # pragma: no cover - optional dependency
+    jax = None
     jnp = None
     lax = None
     _HAS_JAX = False
@@ -376,6 +378,31 @@ def shear_fdtd_jax(  # noqa: PLR0912
     memory cost is ``nx * ny * nz * 3 * 4`` bytes (~17.7 MB at 145x101x101);
     callers control the time resolution via ``snapshot_stride``. Not supported
     together with ``return_traces=True`` in v1.
+
+    Differentiation
+    ---------------
+    The solver can be differentiated with ``jax.grad``, ``jax.vjp`` and
+    ``jax.jvp`` with respect to the body force (``bx``, ``by``, ``bz``), the
+    material fields (``rho``, ``mu``, ``opts["eta"]``), the envelope
+    ``opts["env_t"]``, the initial conditions ``opts["initial_u"]`` and
+    ``opts["initial_v"]``, and the scalars ``dT`` and ``opts["vel_damp"]``.
+    When any of these is a JAX tracer the outputs are returned as JAX arrays
+    whatever the value of ``return_device``.
+
+    ``opts["projection"]`` selects the Helmholtz projection of a separable
+    force. ``"numpy"`` uses :func:`project_vector_field` (double-precision
+    CG, not differentiable), ``"jax"`` uses :func:`project_vector_field_jax`
+    (single-precision CG, differentiated as a linear solve) and
+    ``"none"`` applies the force as given. The default ``None`` uses
+    ``"jax"`` when a force component is a tracer and ``"numpy"`` otherwise,
+    so calls without differentiation are unchanged.
+
+    ``opts["checkpoint_every"]`` (a positive int) bounds the memory of
+    reverse-mode differentiation. The time loop is divided into segments of
+    that many steps, only the state at the start of each segment is stored,
+    and each segment is recomputed during the backward pass. With
+    ``snapshot_stride`` the segments are the snapshot intervals. Without it
+    the backward pass stores two displacement fields per time step.
     """
     _require_jax()
     # Determine grid shape from any provided body-force component
@@ -405,22 +432,46 @@ def shear_fdtd_jax(  # noqa: PLR0912
     if opts.get("reproject_every"):
         msg = "reproject_every is only implemented in the NumPy solver (shear_fdtd)."
         raise NotImplementedError(msg)
-    vel_damp = float(opts.get("vel_damp", 0.0))
+    vel_damp = opts.get("vel_damp", 0.0)
+    if _is_tracer(vel_damp):
+        has_damping = True
+    else:
+        vel_damp = float(vel_damp)
+        has_damping = vel_damp > 0.0
     poisson_tol = float(opts.get("poisson_tol", 1e-5))
     poisson_max_iters = int(opts.get("poisson_max_iters", 200))
     use_jit = bool(opts.get("jit", True))
+    projection = opts.get("projection")
+    if projection not in {None, "numpy", "jax", "none"}:
+        msg = "opts['projection'] must be None, 'numpy', 'jax' or 'none'."
+        raise ValueError(msg)
+    checkpoint_every = opts.get("checkpoint_every")
+    if checkpoint_every is not None:
+        checkpoint_every = int(checkpoint_every)
+        if checkpoint_every <= 0:
+            msg = "checkpoint_every must be a positive integer."
+            raise ValueError(msg)
 
     nx, ny, nz = ref.shape[:3]
     env_t = opts.get("env_t")
     if env_t is not None:
-        env_t_np = np.asarray(env_t, dtype=np.float32).ravel()
-        if env_t_np.shape[0] != n_steps:
-            msg = f"env_t length ({env_t_np.shape[0]}) must equal n_steps ({n_steps})."
+        env_t_jax = jnp.asarray(env_t, dtype=jnp.float32).ravel()
+        if env_t_jax.shape[0] != n_steps:
+            msg = f"env_t length ({env_t_jax.shape[0]}) must equal n_steps ({n_steps})."
             raise ValueError(msg)
-        _z3d = np.zeros((nx, ny, nz), dtype=np.float32)
-        bx_3d = _z3d if bx is None else np.asarray(bx, dtype=np.float32)
-        by_3d = _z3d if by is None else np.asarray(by, dtype=np.float32)
-        bz_3d = _z3d if bz is None else np.asarray(bz, dtype=np.float32)
+        if projection is None:
+            traced_force = any(_is_tracer(b) for b in (bx, by, bz))
+            projection = "jax" if traced_force else "numpy"
+        if projection == "numpy":
+            _z3d = np.zeros((nx, ny, nz), dtype=np.float32)
+            bx_3d = _z3d if bx is None else np.asarray(bx, dtype=np.float32)
+            by_3d = _z3d if by is None else np.asarray(by, dtype=np.float32)
+            bz_3d = _z3d if bz is None else np.asarray(bz, dtype=np.float32)
+        else:
+            _z3d = jnp.zeros((nx, ny, nz), dtype=jnp.float32)
+            bx_3d = _z3d if bx is None else jnp.asarray(bx, dtype=jnp.float32)
+            by_3d = _z3d if by is None else jnp.asarray(by, dtype=jnp.float32)
+            bz_3d = _z3d if bz is None else jnp.asarray(bz, dtype=jnp.float32)
         use_precomputed_projection = True
     else:
         bx = _prepare_body_component_jax(bx, nx, ny, nz, n_steps)
@@ -434,7 +485,7 @@ def shear_fdtd_jax(  # noqa: PLR0912
     inv_rho = 1.0 / rho_field
 
     eta_field = opts.get("eta", 0.0)
-    if np.isscalar(eta_field):
+    if np.isscalar(eta_field) and not _is_tracer(eta_field):
         eta_scalar = float(eta_field)
         if eta_scalar != 0.0:
             eta_field = _prepare_material_field_jax(eta_scalar, nx, ny, nz)
@@ -460,34 +511,47 @@ def shear_fdtd_jax(  # noqa: PLR0912
     initial_u = opts.get("initial_u")
     initial_v = opts.get("initial_v")
     if initial_u is not None:
-        initial_u = np.asarray(initial_u, dtype=np.float32)
+        initial_u = jnp.asarray(initial_u, dtype=jnp.float32)
         if initial_u.shape != (nx, ny, nz, 3):
             msg = "initial_u must match shape (nx,ny,nz,3)"
             raise ValueError(msg)
-        u_curr = jnp.asarray(initial_u) * mask_center_4
+        u_curr = initial_u * mask_center_4
     if initial_v is not None:
-        initial_v = np.asarray(initial_v, dtype=np.float32)
+        initial_v = jnp.asarray(initial_v, dtype=jnp.float32)
         if initial_v.shape != (nx, ny, nz, 3):
             msg = "initial_v must match shape (nx,ny,nz,3)"
             raise ValueError(msg)
-        u_prev = (u_curr - dT * jnp.asarray(initial_v)) * mask_center_4
+        u_prev = (u_curr - dT * initial_v) * mask_center_4
 
     # Pre-compute or transpose body forces for scan
     if use_precomputed_projection:
-        fx0_np, fy0_np, fz0_np = project_vector_field(
-            bx_3d,
-            by_3d,
-            bz_3d,
-            dX,
-            dY,
-            dZ,
-            poisson_tol,
-            poisson_max_iters,
-        )
-        fx0 = jnp.asarray(fx0_np)
-        fy0 = jnp.asarray(fy0_np)
-        fz0 = jnp.asarray(fz0_np)
-        env_t_jax = jnp.asarray(env_t_np)
+        if projection == "numpy":
+            fx0_np, fy0_np, fz0_np = project_vector_field(
+                bx_3d,
+                by_3d,
+                bz_3d,
+                dX,
+                dY,
+                dZ,
+                poisson_tol,
+                poisson_max_iters,
+            )
+            fx0 = jnp.asarray(fx0_np)
+            fy0 = jnp.asarray(fy0_np)
+            fz0 = jnp.asarray(fz0_np)
+        elif projection == "jax":
+            fx0, fy0, fz0 = project_vector_field_jax(
+                bx_3d,
+                by_3d,
+                bz_3d,
+                dX,
+                dY,
+                dZ,
+                poisson_tol,
+                poisson_max_iters,
+            )
+        else:
+            fx0, fy0, fz0 = bx_3d * mask_center, by_3d * mask_center, bz_3d * mask_center
     else:
         bx_t = jnp.transpose(bx, (3, 0, 1, 2))
         by_t = jnp.transpose(by, (3, 0, 1, 2))
@@ -537,7 +601,7 @@ def shear_fdtd_jax(  # noqa: PLR0912
             ),
             axis=-1,
         )
-        if vel_damp > 0.0:
+        if has_damping:
             u_next = u_curr_s + (1.0 - vel_damp) * (u_next - u_curr_s)
         u_next = u_next * mask_center_4
         if return_traces:
@@ -546,14 +610,10 @@ def shear_fdtd_jax(  # noqa: PLR0912
             traces_t = jnp.zeros((0,), dtype=jnp.float32)
         return u_next, traces_t
 
-    def _force_at(idx):
-        """Return (fx, fy, fz) at step ``idx``, projected and ready for _fdtd_core."""
-        if use_precomputed_projection:
-            scale = env_t_jax[idx]
-            return fx0 * scale, fy0 * scale, fz0 * scale
-        fx_in = lax.dynamic_index_in_dim(bx_t, idx, axis=0, keepdims=False)
-        fy_in = lax.dynamic_index_in_dim(by_t, idx, axis=0, keepdims=False)
-        fz_in = lax.dynamic_index_in_dim(bz_t, idx, axis=0, keepdims=False)
+    def _project_step(fx_in, fy_in, fz_in):
+        """Project a time-dependent force at one step."""
+        if projection == "none":
+            return fx_in * mask_center, fy_in * mask_center, fz_in * mask_center
         return project_vector_field_jax(
             fx_in,
             fy_in,
@@ -564,6 +624,16 @@ def shear_fdtd_jax(  # noqa: PLR0912
             poisson_tol,
             poisson_max_iters,
         )
+
+    def _force_at(idx):
+        """Return (fx, fy, fz) at step ``idx``, projected and ready for _fdtd_core."""
+        if use_precomputed_projection:
+            scale = env_t_jax[idx]
+            return fx0 * scale, fy0 * scale, fz0 * scale
+        fx_in = lax.dynamic_index_in_dim(bx_t, idx, axis=0, keepdims=False)
+        fy_in = lax.dynamic_index_in_dim(by_t, idx, axis=0, keepdims=False)
+        fz_in = lax.dynamic_index_in_dim(bz_t, idx, axis=0, keepdims=False)
+        return _project_step(fx_in, fy_in, fz_in)
 
     if snapshot_stride is not None:
         stride = snapshot_stride
@@ -576,14 +646,21 @@ def shear_fdtd_jax(  # noqa: PLR0912
             u_next, _ = _fdtd_core(u_prev_s, u_curr_s, fx, fy, fz)
             return (base, u_curr_s, u_next)
 
-        def outer_step(carry, base):
-            u_prev_s, u_curr_s = carry
+        def advance_stride(base, u_prev_s, u_curr_s):
             _, u_prev_new, u_curr_new = lax.fori_loop(
                 0,
                 stride,
                 inner_body,
                 (base, u_prev_s, u_curr_s),
             )
+            return u_prev_new, u_curr_new
+
+        if checkpoint_every is not None:
+            advance_stride = jax.checkpoint(advance_stride)
+
+        def outer_step(carry, base):
+            u_prev_s, u_curr_s = carry
+            u_prev_new, u_curr_new = advance_stride(base, u_prev_s, u_curr_s)
             return (u_prev_new, u_curr_new), u_curr_new
 
         def run_snapshot_scan(u_prev0, u_curr0):
@@ -601,7 +678,7 @@ def shear_fdtd_jax(  # noqa: PLR0912
         u_prev_f, u_curr_f, snapshots = run_snapshot_scan(u_prev, u_curr)
         u_center = u_curr_f
         v_center = (u_curr_f - u_prev_f) / dT
-        if return_device:
+        if return_device or _is_tracer(u_center):
             return u_center, v_center, snapshots
         return np.asarray(u_center), np.asarray(v_center), np.asarray(snapshots)
 
@@ -613,37 +690,46 @@ def shear_fdtd_jax(  # noqa: PLR0912
             u_next, traces_t = _fdtd_core(u_prev_s, u_curr_s, fx, fy, fz)
             return (u_curr_s, u_next), traces_t
 
-        def run_scan(u_prev0, u_curr0):
-            (u_prev_f, u_curr_f), traces = lax.scan(
-                step,
-                (u_prev0, u_curr0),
-                env_t_jax,
-            )
-            return u_prev_f, u_curr_f, traces
+        scan_inputs = env_t_jax
     else:
 
         def step(carry, forces_t):
             u_prev_s, u_curr_s = carry
             fx_in, fy_in, fz_in = forces_t
-            fx, fy, fz = project_vector_field_jax(
-                fx_in,
-                fy_in,
-                fz_in,
-                dX,
-                dY,
-                dZ,
-                poisson_tol,
-                poisson_max_iters,
-            )
+            fx, fy, fz = _project_step(fx_in, fy_in, fz_in)
             u_next, traces_t = _fdtd_core(u_prev_s, u_curr_s, fx, fy, fz)
             return (u_curr_s, u_next), traces_t
 
+        scan_inputs = (bx_t, by_t, bz_t)
+
+    if checkpoint_every is None or checkpoint_every >= n_steps:
+
         def run_scan(u_prev0, u_curr0):
-            (u_prev_f, u_curr_f), traces = lax.scan(
-                step,
-                (u_prev0, u_curr0),
-                (bx_t, by_t, bz_t),
+            (u_prev_f, u_curr_f), traces = lax.scan(step, (u_prev0, u_curr0), scan_inputs)
+            return u_prev_f, u_curr_f, traces
+    else:
+        # Segments of ``checkpoint_every`` steps.  Reverse-mode differentiation
+        # stores the state at the start of each segment and recomputes the
+        # segment, so the stored history is one segment long.
+        n_seg = n_steps // checkpoint_every
+        n_main = n_seg * checkpoint_every
+
+        @jax.checkpoint
+        def run_segment(carry, inputs_seg):
+            return lax.scan(step, carry, inputs_seg)
+
+        def run_scan(u_prev0, u_curr0):
+            inputs_main = jax.tree_util.tree_map(
+                lambda a: a[:n_main].reshape((n_seg, checkpoint_every, *a.shape[1:])),
+                scan_inputs,
             )
+            carry, traces = lax.scan(run_segment, (u_prev0, u_curr0), inputs_main)
+            traces = traces.reshape((n_main, *traces.shape[2:]))
+            if n_main < n_steps:
+                inputs_rest = jax.tree_util.tree_map(lambda a: a[n_main:], scan_inputs)
+                carry, traces_rest = lax.scan(step, carry, inputs_rest)
+                traces = jnp.concatenate((traces, traces_rest), axis=0)
+            u_prev_f, u_curr_f = carry
             return u_prev_f, u_curr_f, traces
 
     if use_jit:
@@ -652,7 +738,7 @@ def shear_fdtd_jax(  # noqa: PLR0912
     u_prev_f, u_curr_f, traces = run_scan(u_prev, u_curr)
     u_center = u_curr_f
     v_center = (u_curr_f - u_prev_f) / dT
-    if return_device:
+    if return_device or _is_tracer(u_center):
         if return_traces:
             return u_center, v_center, jnp.transpose(traces, (1, 0))
         return u_center, v_center
@@ -840,28 +926,43 @@ def _require_jax():
         raise ImportError(msg)
 
 
+def _is_tracer(x):
+    """Return True when ``x`` is a JAX tracer (a value under transformation)."""
+    return _HAS_JAX and isinstance(x, jax.core.Tracer)
+
+
 def _prepare_body_component_jax(comp, nx, ny, nz, n_steps):
     _require_jax()
     if comp is None:
         return jnp.zeros((nx, ny, nz, n_steps), dtype=jnp.float32)
-    comp_np = np.asarray(comp, dtype=np.float32)
-    if comp_np.ndim == 3:
-        comp_np = np.repeat(comp_np[..., np.newaxis], n_steps, axis=3)
-    if comp_np.ndim != 4 or comp_np.shape != (nx, ny, nz, n_steps):
+    if _is_tracer(comp):
+        comp = jnp.asarray(comp, dtype=jnp.float32)
+        if comp.ndim == 3:
+            comp = jnp.repeat(comp[..., None], n_steps, axis=3)
+    else:
+        comp = np.asarray(comp, dtype=np.float32)
+        if comp.ndim == 3:
+            comp = np.repeat(comp[..., np.newaxis], n_steps, axis=3)
+    if comp.ndim != 4 or comp.shape != (nx, ny, nz, n_steps):
         msg = "Body-force component has incompatible shape."
         raise ValueError(msg)
-    return jnp.asarray(comp_np)
+    return jnp.asarray(comp)
 
 
 def _prepare_material_field_jax(field, nx, ny, nz):
     _require_jax()
-    if np.isscalar(field):
+    if _is_tracer(field):
+        field = jnp.asarray(field, dtype=jnp.float32)
+        if field.ndim == 0:
+            return jnp.broadcast_to(field, (nx, ny, nz))
+    elif np.isscalar(field):
         return jnp.full((nx, ny, nz), float(field), dtype=jnp.float32)
-    field_np = np.asarray(field, dtype=np.float32)
-    if field_np.shape != (nx, ny, nz):
+    else:
+        field = jnp.asarray(np.asarray(field, dtype=np.float32))
+    if field.shape != (nx, ny, nz):
         msg = "Material field has incompatible shape."
         raise ValueError(msg)
-    return jnp.asarray(field_np)
+    return field
 
 
 def laplacian_center_jax(field, dX, dY, dZ):
@@ -910,56 +1011,70 @@ def gradient_center_jax(phi, dX, dY, dZ):
 
 
 def poisson_cg_jax(rhs, dX, dY, dZ, mask_center, tol=1e-4, max_iters=200):
-    """Solve ``div(grad(phi)) = -rhs`` via CG (JAX; see :func:`poisson_cg`)."""
+    """Solve ``div(grad(phi)) = -rhs`` via CG (JAX; see :func:`poisson_cg`).
+
+    The solve is registered with ``lax.custom_linear_solve``.  Its derivative
+    is therefore the same linear solve applied to the tangent or cotangent,
+    and no CG iterate is stored for reverse-mode differentiation.  The
+    derivative is that of the exact solve, so it differs from the derivative
+    of the truncated iteration by the CG truncation error.
+    """
     _require_jax()
     rhs = jnp.asarray(rhs)
     dtype = rhs.dtype
     mask = jnp.asarray(mask_center, dtype=dtype)
-    phi0 = jnp.zeros_like(rhs)
+    eps = jnp.finfo(dtype).eps
+    max_iters = int(max_iters)
 
     def apply_a(x):
         gx, gy, gz = gradient_center_jax(x, dX, dY, dZ)
         return -divergence_center_jax(gx, gy, gz, dX, dY, dZ)
 
-    r0 = (rhs - apply_a(phi0)) * mask
-    p0 = r0
-    rs_old0 = jnp.sum(r0 * r0)
-    eps = jnp.finfo(dtype).eps
-    rs0 = jnp.maximum(rs_old0, eps)
+    def matvec(x):
+        return apply_a(x * mask) * mask
 
-    def body_fun(_, state):
-        phi, r, p, rs_old, active = state
-        a_p = apply_a(p) * mask
-        denom = jnp.sum(p * a_p)
-        valid_denom = jnp.isfinite(denom) & (denom > 0.0)
-        safe_denom = jnp.where(valid_denom, denom, jnp.array(1.0, dtype=dtype))
+    def cg_solve(_matvec, b):
+        # The operator acts on the interior only.  The right-hand side of the
+        # transposed solve in reverse mode is not zero on the outer layer, so
+        # it is restricted here.
+        r0 = b * mask
+        rs_old0 = jnp.sum(r0 * r0)
+        rs0 = jnp.maximum(rs_old0, eps)
 
-        alpha = rs_old / safe_denom
-        phi_new = (phi + alpha * p) * mask
-        r_new = (r - alpha * a_p) * mask
-        rs_new = jnp.sum(r_new * r_new)
-        finite_rs = jnp.isfinite(rs_new)
-        rel = jnp.sqrt(rs_new / rs0)
-        can_update = valid_denom & finite_rs
-        keep_iterating = can_update & (rel >= tol)
+        def cond_fun(state):
+            _phi, _r, _p, _rs_old, active, k = state
+            return active & (k < max_iters)
 
-        beta = rs_new / jnp.maximum(rs_old, eps)
-        p_new = (r_new + beta * p) * mask
+        def body_fun(state):
+            phi, r, p, rs_old, _active, k = state
+            a_p = apply_a(p) * mask
+            denom = jnp.sum(p * a_p)
+            valid_denom = jnp.isfinite(denom) & (denom > 0.0)
+            safe_denom = jnp.where(valid_denom, denom, jnp.array(1.0, dtype=dtype))
 
-        do_update = active & can_update
-        phi_out = jnp.where(do_update, phi_new, phi)
-        r_out = jnp.where(do_update, r_new, r)
-        p_out = jnp.where(do_update, p_new, p)
-        rs_old_out = jnp.where(do_update, rs_new, rs_old)
-        active_out = active & keep_iterating
-        return phi_out, r_out, p_out, rs_old_out, active_out
+            alpha = rs_old / safe_denom
+            phi_new = (phi + alpha * p) * mask
+            r_new = (r - alpha * a_p) * mask
+            rs_new = jnp.sum(r_new * r_new)
+            finite_rs = jnp.isfinite(rs_new)
+            rel = jnp.sqrt(rs_new / rs0)
+            can_update = valid_denom & finite_rs
+            keep_iterating = can_update & (rel >= tol)
 
-    phi, _, _, _, _ = lax.fori_loop(
-        0,
-        int(max_iters),
-        body_fun,
-        (phi0, r0, p0, rs_old0, jnp.array(True)),
-    )
+            beta = rs_new / jnp.maximum(rs_old, eps)
+            p_new = (r_new + beta * p) * mask
+
+            phi_out = jnp.where(can_update, phi_new, phi)
+            r_out = jnp.where(can_update, r_new, r)
+            p_out = jnp.where(can_update, p_new, p)
+            rs_old_out = jnp.where(can_update, rs_new, rs_old)
+            return phi_out, r_out, p_out, rs_old_out, keep_iterating, k + 1
+
+        state0 = (jnp.zeros_like(b), r0, r0, rs_old0, jnp.array(True), jnp.array(0, jnp.int32))
+        phi, _, _, _, _, _ = lax.while_loop(cond_fun, body_fun, state0)
+        return phi
+
+    phi = lax.custom_linear_solve(matvec, rhs * mask, cg_solve, symmetric=True)
     return phi.astype(dtype)
 
 
@@ -987,20 +1102,13 @@ def project_vector_field_jax(
 
     div_f = divergence_center_jax(fx, fy, fz, dX, dY, dZ) * mask_center
 
-    def no_projection(_):
-        return fx * mask_center, fy * mask_center, fz * mask_center
-
-    def do_projection(_):
-        phi = poisson_cg_jax(-div_f, dX, dY, dZ, mask_center, tol=tol, max_iters=max_iters)
-        gx, gy, gz = gradient_center_jax(phi, dX, dY, dZ)
-        return (fx - gx) * mask_center, (fy - gy) * mask_center, (fz - gz) * mask_center
-
-    return lax.cond(
-        jnp.max(jnp.abs(div_f)) < 1e-12,
-        no_projection,
-        do_projection,
-        operand=None,
-    )
+    # A zero divergence makes the CG solve return zero without iterating, so
+    # no separate branch is needed for a solenoidal or zero field.  The whole
+    # projection is linear in the field, which keeps its derivative defined
+    # when the field is zero.
+    phi = poisson_cg_jax(-div_f, dX, dY, dZ, mask_center, tol=tol, max_iters=max_iters)
+    gx, gy, gz = gradient_center_jax(phi, dX, dY, dZ)
+    return (fx - gx) * mask_center, (fy - gy) * mask_center, (fz - gz) * mask_center
 
 
 def project_body_force_to_shear_jax(
