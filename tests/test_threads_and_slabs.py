@@ -42,8 +42,20 @@ def test_split_range_covers_range_once():
 
 def test_small_grid_uses_one_thread():
     assert solver._resolve_threads(8, n_cells=1000) == 1
-    assert solver._resolve_threads(None) in (1, int(__import__('os').environ.get('SHEARWAVE_NUM_THREADS') or 1))
+
+
+def test_default_is_one_thread(monkeypatch):
+    monkeypatch.delenv("SHEARWAVE_NUM_THREADS", raising=False)
+    assert solver._resolve_threads(None) == 1
+    monkeypatch.setenv("SHEARWAVE_NUM_THREADS", "3")
+    assert solver._resolve_threads(None) == 3
+
+
+def test_minus_one_uses_up_to_eight_threads():
     assert 1 <= solver._resolve_threads(-1) <= 8
+
+
+def test_large_grid_keeps_requested_threads():
     assert solver._resolve_threads(8, n_cells=10 * solver._MIN_CELLS_PER_THREAD) == 8
 
 
