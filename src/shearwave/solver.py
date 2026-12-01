@@ -11,6 +11,9 @@ Supports both NumPy (CPU) and JAX (GPU/TPU) backends.
 
 # ruff: noqa: ANN001, ANN201, ANN202, FBT002, FBT003, SIM108
 
+import os
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 
 try:
@@ -71,6 +74,12 @@ def shear_fdtd(  # noqa: PLR0912
             divergence at a rate proportional to the wall-normal
             displacement; this option removes it at the cost of two CG
             solves per event. 0 (default) leaves the scheme unchanged.
+          - n_threads (None) - number of threads for the time loop and the
+            Poisson solve. None reads the environment variable
+            SHEARWAVE_NUM_THREADS and otherwise uses 1. A value of -1 uses
+            min(8, available CPUs). Grids with fewer than 150,000 cells per
+            thread use fewer threads. The result does not depend on the
+            number of threads.
           - verbose (False)
           - progress_every (max(1, n_steps//10))
     callback : callable(it, u_center), optional
@@ -91,9 +100,11 @@ def shear_fdtd(  # noqa: PLR0912
         raise ValueError(msg)
 
     opts = opts or {}
-    vel_damp = opts.get("vel_damp", 0.0)
+    dX, dY, dZ, dT = float(dX), float(dY), float(dZ), float(dT)  # noqa: N806
+    vel_damp = float(opts.get("vel_damp", 0.0))
     poisson_tol = opts.get("poisson_tol", 1e-5)
     poisson_max_iters = opts.get("poisson_max_iters", 200)
+    n_threads = _resolve_threads(opts.get("n_threads"))
     reproject_every = int(opts.get("reproject_every", 0) or 0)
     if reproject_every < 0:
         msg = "reproject_every must be a non-negative integer."
@@ -183,6 +194,7 @@ def shear_fdtd(  # noqa: PLR0912
             dZ,
             poisson_tol,
             poisson_max_iters,
+            n_threads=n_threads,
         )
 
     # Pre-compute Helmholtz projection once for separable forces
@@ -191,39 +203,118 @@ def shear_fdtd(  # noqa: PLR0912
             print("Pre-computing Helmholtz projection (separable force)...")
         fx0, fy0, fz0 = project_force(bx_3d, by_3d, bz_3d)
 
+    # The update is evaluated on the interior only, for the three components
+    # at once, in slabs of x-planes small enough for the work arrays to stay in
+    # cache.  The arithmetic and its order are those of ``laplacian_center``
+    # and of the leapfrog formulas in the comments below, so the result is the
+    # same as that of a whole-array, component-by-component evaluation.
+    c = (slice(1, -1), slice(1, -1), slice(1, -1))
+    dx2, dy2, dz2 = dX**2, dY**2, dZ**2
+    one_minus_damp = 1.0 - vel_damp
+    slab = _slab_planes(ny * nz * 3 * 4, opts.get("slab_bytes"))
+
+    mu_over_rho_i = mu_over_rho[c][..., None]
+    inv_rho_i = inv_rho[c][..., None]
+    eta_over_rho_i = eta_over_rho[c][..., None] if has_viscosity else None
+    if use_precomputed_projection:
+        f0 = np.stack((fx0[c], fy0[c], fz0[c]), axis=-1)
+
+    slab_shape = (slab, ny - 2, nz - 2, 3)
+    has_force_arrays = not use_precomputed_projection
+
+    def make_buffers():
+        bufs = [np.empty(slab_shape, dtype=np.float32) for _ in range(4)]
+        if has_viscosity:
+            bufs.append(np.empty((slab + 2, ny, nz, 3), dtype=np.float32))
+            bufs.append(np.empty(slab_shape, dtype=np.float32))
+        return bufs
+
+    def laplacian_slab(field, lap, work, two_center):
+        """7-point Laplacian of the interior planes of ``field`` (m+2, ny, nz, 3).
+
+        ``two_center`` receives ``2 * field`` on those planes.
+        """
+        np.multiply(field[c], 2.0, out=two_center)
+        np.subtract(field[2:, 1:-1, 1:-1], two_center, out=lap)
+        np.add(lap, field[:-2, 1:-1, 1:-1], out=lap)
+        np.divide(lap, dx2, out=lap)
+        np.subtract(field[1:-1, 2:, 1:-1], two_center, out=work)
+        np.add(work, field[1:-1, :-2, 1:-1], out=work)
+        np.divide(work, dy2, out=work)
+        np.add(lap, work, out=lap)
+        np.subtract(field[1:-1, 1:-1, 2:], two_center, out=work)
+        np.add(work, field[1:-1, 1:-1, :-2], out=work)
+        np.divide(work, dz2, out=work)
+        np.add(lap, work, out=lap)
+
+    def update_planes(task):
+        """Advance the interior planes ``lo .. hi-1`` by one step into ``u_next``."""
+        (lo, hi), bufs = task
+        for i0 in range(lo, hi, slab):
+            i1 = min(i0 + slab, hi)
+            m = i1 - i0
+            lap, work, two_u, accel = bufs[0][:m], bufs[1][:m], bufs[2][:m], bufs[3][:m]
+            u_curr_s = u_curr[i0 - 1 : i1 + 1]
+            u_prev_s = u_prev[i0 - 1 : i1 + 1]
+
+            # accel = (mu/rho) * lap(u) + f / rho
+            if has_force_arrays:
+                accel[..., 0] = step_force[0][i0:i1, 1:-1, 1:-1]
+                accel[..., 1] = step_force[1][i0:i1, 1:-1, 1:-1]
+                accel[..., 2] = step_force[2][i0:i1, 1:-1, 1:-1]
+            else:
+                np.multiply(f0[i0 - 1 : i1 - 1], step_force[0], out=accel)
+            np.multiply(accel, inv_rho_i[i0 - 1 : i1 - 1], out=accel)
+            laplacian_slab(u_curr_s, lap, work, two_u)
+            np.multiply(lap, mu_over_rho_i[i0 - 1 : i1 - 1], out=lap)
+            np.add(lap, accel, out=accel)
+
+            if has_viscosity:
+                # accel += (eta/rho) * lap(v), v = (u_curr - u_prev) / dT
+                vel = bufs[4][: m + 2]
+                np.subtract(u_curr_s, u_prev_s, out=vel)
+                np.divide(vel, dT, out=vel)
+                # ``two_u`` is still needed, so ``2 * vel`` goes to a spare array
+                laplacian_slab(vel, lap, work, bufs[5][:m])
+                np.multiply(lap, eta_over_rho_i[i0 - 1 : i1 - 1], out=lap)
+                np.add(accel, lap, out=accel)
+
+            # u_next = 2 u_curr - u_prev + dt^2 accel
+            u_next_i = u_next[i0:i1, 1:-1, 1:-1]
+            np.multiply(accel, dt2, out=accel)
+            np.subtract(two_u, u_prev_s[c], out=u_next_i)
+            np.add(u_next_i, accel, out=u_next_i)
+
+            if vel_damp > 0.0:
+                # u_next = u_curr + (1 - vel_damp) * (u_next - u_curr)
+                u_curr_i = u_curr_s[c]
+                np.subtract(u_next_i, u_curr_i, out=u_next_i)
+                np.multiply(u_next_i, one_minus_damp, out=u_next_i)
+                np.add(u_curr_i, u_next_i, out=u_next_i)
+
+    ranges = _split_range(1, nx - 1, _resolve_threads(n_threads, nx * ny * nz))
+    tasks = [(rng, make_buffers()) for rng in ranges]
+    pool = ThreadPoolExecutor(len(tasks)) if len(tasks) > 1 else None
+    step_force = [None, None, None]
+
     for it in range(n_steps):
         if use_precomputed_projection:
-            scale = env_t[it]
-            fx, fy, fz = fx0 * scale, fy0 * scale, fz0 * scale
+            step_force[0] = env_t[it]
         else:
-            fx, fy, fz = project_force(bx[..., it], by[..., it], bz[..., it])
+            step_force[:] = project_force(bx[..., it], by[..., it], bz[..., it])
 
-        lap_u_x = laplacian_center(u_curr[..., 0], dX, dY, dZ)
-        lap_u_y = laplacian_center(u_curr[..., 1], dX, dY, dZ)
-        lap_u_z = laplacian_center(u_curr[..., 2], dX, dY, dZ)
+        if pool is None:
+            update_planes(tasks[0])
+        else:
+            list(pool.map(update_planes, tasks))
 
-        accel_x = mu_over_rho * lap_u_x + fx * inv_rho
-        accel_y = mu_over_rho * lap_u_y + fy * inv_rho
-        accel_z = mu_over_rho * lap_u_z + fz * inv_rho
-
-        if has_viscosity:
-            vel_curr = (u_curr - u_prev) / dT
-            vel_curr *= mask_center[..., None]
-            lap_v_x = laplacian_center(vel_curr[..., 0], dX, dY, dZ)
-            lap_v_y = laplacian_center(vel_curr[..., 1], dX, dY, dZ)
-            lap_v_z = laplacian_center(vel_curr[..., 2], dX, dY, dZ)
-            accel_x += eta_over_rho * lap_v_x
-            accel_y += eta_over_rho * lap_v_y
-            accel_z += eta_over_rho * lap_v_z
-
-        u_next[..., 0] = 2.0 * u_curr[..., 0] - u_prev[..., 0] + dt2 * accel_x
-        u_next[..., 1] = 2.0 * u_curr[..., 1] - u_prev[..., 1] + dt2 * accel_y
-        u_next[..., 2] = 2.0 * u_curr[..., 2] - u_prev[..., 2] + dt2 * accel_z
-
-        if vel_damp > 0.0:
-            u_next = u_curr + (1.0 - vel_damp) * (u_next - u_curr)
-
-        u_next *= mask_center[Ellipsis, None]
+        # zero-Dirichlet box walls
+        u_next[0] = 0.0
+        u_next[-1] = 0.0
+        u_next[:, 0] = 0.0
+        u_next[:, -1] = 0.0
+        u_next[:, :, 0] = 0.0
+        u_next[:, :, -1] = 0.0
 
         if callback is not None:
             callback(it, u_next)
@@ -231,12 +322,20 @@ def shear_fdtd(  # noqa: PLR0912
         if verbose and (it + 1) % progress_every == 0:
             print(f"FDTD it={it + 1}/{n_steps}")
 
-        u_prev, u_curr = u_curr, u_next.copy()
+        if callback is None:
+            u_prev, u_curr, u_next = u_curr, u_next, u_prev
+        else:
+            # the callback may keep a reference to the array it was given
+            u_prev, u_curr = u_curr, u_next
+            u_next = np.empty_like(u_curr)
 
         if reproject_every and (it + 1) % reproject_every == 0:
             for arr in (u_curr, u_prev):
                 px, py, pz = project_force(arr[..., 0], arr[..., 1], arr[..., 2])
                 arr[..., 0], arr[..., 1], arr[..., 2] = px, py, pz
+
+    if pool is not None:
+        pool.shutdown()
 
     u_center = u_curr.copy()
     v_center = (u_curr - u_prev) / dT
@@ -650,6 +749,7 @@ def project_vector_field(
     dZ,
     tol,
     max_iters,
+    n_threads=None,
 ):
     """Project a vector field to be divergence-free (Helmholtz decomposition).
 
@@ -675,7 +775,9 @@ def project_vector_field(
         fz *= mask_center
         return fx, fy, fz
 
-    phi = poisson_cg(-div_f, dX, dY, dZ, mask_center, tol=tol, max_iters=max_iters)
+    phi = poisson_cg(
+        -div_f, dX, dY, dZ, mask_center, tol=tol, max_iters=max_iters, n_threads=n_threads
+    )
     gx, gy, gz = gradient_center(phi, dX, dY, dZ)
     fx = (fx - gx) * mask_center
     fy = (fy - gy) * mask_center
@@ -1007,7 +1109,9 @@ def project_face_forces(
     return bx_face, by_face, bz_face
 
 
-def poisson_cg(rhs, dX, dY, dZ, mask_center, tol=1e-4, max_iters=200):
+def poisson_cg(
+    rhs, dX, dY, dZ, mask_center, tol=1e-4, max_iters=200, slab_bytes=None, n_threads=None
+):
     """Solve the discrete Poisson equation ``div(grad(phi)) = -rhs`` via CG.
 
     The operator is the composition ``div_center(grad_center(.))`` (not the
@@ -1021,33 +1125,182 @@ def poisson_cg(rhs, dX, dY, dZ, mask_center, tol=1e-4, max_iters=200):
     mask64 = mask_center.astype(np.float64, copy=False)
     phi = np.zeros_like(rhs64)
 
-    def apply_a(x):
-        gx, gy, gz = gradient_center(x, dX, dY, dZ)
-        return -divergence_center(gx, gy, gz, dX, dY, dZ)
+    # ``-div(grad(x))`` is evaluated on the interior in slabs of x-planes small
+    # enough for the work arrays to stay in cache, in the arithmetic order of
+    # ``gradient_center`` and ``divergence_center``.
+    nx, ny, nz = rhs64.shape
+    c = (slice(1, -1), slice(1, -1), slice(1, -1))
+    two_dx, two_dy, two_dz = 2.0 * dX, 2.0 * dY, 2.0 * dZ
+    slab = _slab_planes(ny * nz * 8, slab_bytes)
+    a_p = np.zeros_like(rhs64)
+    work = np.empty_like(rhs64)
 
-    r = (rhs64 - apply_a(phi)) * mask64
+    def make_buffers():
+        # gradient components on a slab; the outer layer of each stays zero
+        return (
+            np.zeros((slab + 2, ny - 2, nz - 2)),
+            np.zeros((slab, ny, nz - 2)),
+            np.zeros((slab, ny - 2, nz)),
+            np.empty((slab, ny - 2, nz - 2)),
+            np.empty((slab, ny - 2, nz - 2)),
+        )
+
+    # With the standard interior mask, multiplying by the mask changes nothing
+    # because every array is already zero on the outer layer.
+    interior_mask = np.zeros_like(mask64)
+    interior_mask[c] = 1.0
+    apply_mask = not np.array_equal(mask64, interior_mask)
+    del interior_mask
+
+    n_threads = _resolve_threads(n_threads, nx * ny * nz)
+    interior_tasks = [(rng, make_buffers()) for rng in _split_range(1, nx - 1, n_threads)]
+    full_ranges = _split_range(0, nx, n_threads)
+    pool = ThreadPoolExecutor(n_threads) if n_threads > 1 else None
+
+    def run(fn, items):
+        if pool is None or len(items) == 1:
+            for item in items:
+                fn(item)
+        else:
+            list(pool.map(fn, items))
+
+    def apply_a_planes(task):
+        """Write ``-div(grad(p))`` on the interior planes ``lo .. hi-1`` into ``a_p``."""
+        (lo_t, hi_t), (gx_buf, gy_buf, gz_buf, div_buf, work_buf) = task
+        x = p
+        for i0 in range(lo_t, hi_t, slab):
+            i1 = min(i0 + slab, hi_t)
+            m = i1 - i0
+            # d/dx on planes i0-1 .. i1; it is zero on the two outer planes
+            gx = gx_buf[: m + 2]
+            lo, hi = max(i0 - 1, 1), min(i1 + 1, nx - 1)
+            if lo > i0 - 1:
+                gx[0] = 0.0
+            if hi < i1 + 1:
+                gx[m + 1] = 0.0
+            gx_i = gx[lo - i0 + 1 : hi - i0 + 1]
+            np.subtract(x[lo + 1 : hi + 1, 1:-1, 1:-1], x[lo - 1 : hi - 1, 1:-1, 1:-1], out=gx_i)
+            np.divide(gx_i, two_dx, out=gx_i)
+            gy, gz, div, wk = gy_buf[:m], gz_buf[:m], div_buf[:m], work_buf[:m]
+            gy_i = gy[:, 1:-1]
+            np.subtract(x[i0:i1, 2:, 1:-1], x[i0:i1, :-2, 1:-1], out=gy_i)
+            np.divide(gy_i, two_dy, out=gy_i)
+            gz_i = gz[:, :, 1:-1]
+            np.subtract(x[i0:i1, 1:-1, 2:], x[i0:i1, 1:-1, :-2], out=gz_i)
+            np.divide(gz_i, two_dz, out=gz_i)
+
+            np.subtract(gx[2:], gx[:-2], out=div)
+            np.divide(div, two_dx, out=div)
+            np.subtract(gy[:, 2:], gy[:, :-2], out=wk)
+            np.divide(wk, two_dy, out=wk)
+            np.add(div, wk, out=div)
+            np.subtract(gz[:, :, 2:], gz[:, :, :-2], out=wk)
+            np.divide(wk, two_dz, out=wk)
+            np.add(div, wk, out=div)
+            np.negative(div, out=a_p[i0:i1, 1:-1, 1:-1])
+
+    def p_dot_a_p(rng):
+        """Mask ``a_p`` and write ``p * a_p`` into ``work``."""
+        sl = slice(*rng)
+        if apply_mask:
+            np.multiply(a_p[sl], mask64[sl], out=a_p[sl])
+        np.multiply(p[sl], a_p[sl], out=work[sl])
+
+    def update_phi_r(rng):
+        """Update ``phi += alpha p`` and ``r -= alpha A p``, and write ``r * r`` into ``work``."""
+        sl = slice(*rng)
+        np.multiply(p[sl], alpha, out=work[sl])
+        np.add(phi[sl], work[sl], out=phi[sl])
+        np.multiply(a_p[sl], alpha, out=work[sl])
+        np.subtract(r[sl], work[sl], out=r[sl])
+        if apply_mask:
+            np.multiply(phi[sl], mask64[sl], out=phi[sl])
+            np.multiply(r[sl], mask64[sl], out=r[sl])
+        np.multiply(r[sl], r[sl], out=work[sl])
+
+    def update_p(rng):
+        """Set ``p = r + beta p``."""
+        sl = slice(*rng)
+        np.multiply(p[sl], beta, out=p[sl])
+        np.add(r[sl], p[sl], out=p[sl])
+        if apply_mask:
+            np.multiply(p[sl], mask64[sl], out=p[sl])
+
+    # phi = 0, so the initial residual is the masked right-hand side.  The
+    # inner products are summed over the whole array in one call, so their
+    # value does not depend on how the planes are divided among threads.
+    r = rhs64 * mask64
     p = r.copy()
-    rs_old = np.sum(r * r)
+    rs_old = np.sum(np.multiply(r, r, out=work))
     rs0 = max(rs_old, np.finfo(np.float64).eps)
 
     for _ in range(max_iters):
-        a_p = apply_a(p) * mask64
-        denom = np.sum(p * a_p)
+        run(apply_a_planes, interior_tasks)
+        run(p_dot_a_p, full_ranges)
+        denom = np.sum(work)
         if not np.isfinite(denom) or denom <= 0.0:
             break
         alpha = rs_old / denom
-        phi = (phi + alpha * p) * mask64
-        r = (r - alpha * a_p) * mask64
-        rs_new = np.sum(r * r)
+        run(update_phi_r, full_ranges)
+        rs_new = np.sum(work)
         if not np.isfinite(rs_new):
             break
         if np.sqrt(rs_new / rs0) < tol:
             break
         beta = rs_new / max(rs_old, np.finfo(np.float64).eps)
-        p = (r + beta * p) * mask64
+        run(update_p, full_ranges)
         rs_old = rs_new
 
+    if pool is not None:
+        pool.shutdown()
+
     return phi.astype(rhs.dtype, copy=False)
+
+
+_SLAB_BYTES = 1024 * 1024
+_MIN_CELLS_PER_THREAD = 150_000
+
+
+def _slab_planes(plane_bytes, slab_bytes=None):
+    """Return the number of x-planes per slab for cache-blocked evaluation.
+
+    ``plane_bytes`` is the size of one x-plane of the field.  ``slab_bytes``
+    is the target size of one work array (default 1 MB).
+    """
+    target = _SLAB_BYTES if slab_bytes is None else slab_bytes
+    return max(1, int(target // max(1, plane_bytes)))
+
+
+def _resolve_threads(n_threads=None, n_cells=None):
+    """Return the number of worker threads.
+
+    ``None`` reads the environment variable ``SHEARWAVE_NUM_THREADS`` and
+    otherwise uses 1, so that callers running several solver processes do not
+    oversubscribe the CPU.  ``-1`` uses ``min(8, available CPUs)``.  When ``n_cells`` is given the
+    count is reduced so that each thread has at least 150,000 grid cells,
+    because threads slow down small grids.
+    """
+    if n_threads is None:
+        env = os.environ.get("SHEARWAVE_NUM_THREADS")
+        n_threads = int(env) if env else 1
+    if int(n_threads) < 0:
+        try:
+            available = len(os.sched_getaffinity(0))
+        except AttributeError:
+            available = os.cpu_count() or 1
+        n_threads = min(8, available)
+    n_threads = max(1, int(n_threads))
+    if n_cells is not None:
+        n_threads = min(n_threads, max(1, int(n_cells) // _MIN_CELLS_PER_THREAD))
+    return n_threads
+
+
+def _split_range(start, stop, n_parts):
+    """Split ``start .. stop-1`` into at most ``n_parts`` contiguous ranges."""
+    n = max(0, stop - start)
+    n_parts = max(1, min(n_parts, n))
+    edges = [start + (n * k) // n_parts for k in range(n_parts + 1)]
+    return [(edges[k], edges[k + 1]) for k in range(n_parts)]
 
 
 def hann1d(n):
