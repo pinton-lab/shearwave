@@ -34,6 +34,7 @@ u, v = shear_fdtd(bx, by, bz, rho, mu, dX, dY, dZ, dT, nT, opts={})
 - Strain tensor and invariant computation
 - Acoustic strain and strain gradient analysis
 - Gradients of the JAX solver with respect to the force, the material fields and the initial conditions
+- Optional absorbing layer on the box faces (grid stretching and graded damping)
 
 ## Threads (NumPy solver)
 
@@ -76,6 +77,34 @@ grad_mu = jax.grad(loss)(mu)  # same shape as mu
   differs from the derivative of the truncated CG iteration by the CG
   truncation error, so use a tight `poisson_tol` and enough
   `poisson_max_iters` when the force gradient matters.
+
+## Absorbing layer (NumPy and JAX solvers)
+
+The box walls are clamped. `opts["absorbing"]` adds a layer next to the walls
+that stretches the grid and damps the velocity, so that a small box behaves
+like a larger one. It is off by default.
+
+```python
+from shearwave import absorbing_layer, shear_fdtd
+
+layer = {"thickness": 20, "faces": ["x-", "x+", "y-", "y+", "z-", "z+"]}
+opts = {"env_t": env_t, "eta": 0.5, "absorbing": layer}
+u, v = shear_fdtd(bx, by, bz, rho, mu, dX, dY, dZ, dT, nT, opts=opts)
+
+info = absorbing_layer(bx.shape, (dX, dY, dZ), dT, 2.14, layer)
+u_interior = u[info["interior"]]  # the voxels outside the layer
+```
+
+- `thickness` (20) is the layer thickness in voxels, `faces` selects the faces
+  with a layer (the others stay plain clamped walls), `profile`
+  (`"quadratic"`) is the ramp, `stretch` (6) is the cell width at the wall
+  relative to the grid spacing, and `reflection` (0.2) or `sigma_max` sets the
+  damping strength. `absorbing=True` or an integer thickness uses the defaults.
+- The displacement inside the layer is on the stretched grid. Discard the
+  layer before computing strain, and keep the body force out of it.
+- `stretch=1` gives a damping layer on the regular grid. For slow pushes this
+  alone does not improve on clamped walls. See
+  `validation/ABSORBING_LAYER.md` for measurements.
 
 ## License
 

@@ -19,6 +19,7 @@ from .acoustic_strain import (
 )
 from .radiation_force import compute_radiation_force, compute_radiation_force_velocity
 from .solver import (
+    absorbing_layer,
     divergence_center,
     elastic_solve_static,
     gradient_center,
@@ -33,6 +34,7 @@ from .strain import compute_strain_invariants, compute_strain_tensor
 
 __all__ = [
     "__version__",
+    "absorbing_layer",
     "compute_acoustic_strain_gradient",
     "compute_acoustic_strain_gradient_peak",
     "compute_acoustic_strain_peak",

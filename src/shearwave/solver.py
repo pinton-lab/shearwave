@@ -82,6 +82,9 @@ def shear_fdtd(  # noqa: PLR0912
             min(8, available CPUs). Grids with fewer than 150,000 cells per
             thread use fewer threads. The result does not depend on the
             number of threads.
+          - absorbing (None) - opt-in absorbing layer on the box faces, see
+            :func:`absorbing_layer`. None (default) leaves the scheme
+            unchanged.
           - verbose (False)
           - progress_every (max(1, n_steps//10))
     callback : callable(it, u_center), optional
@@ -138,6 +141,35 @@ def shear_fdtd(  # noqa: PLR0912
     mu_field = _prepare_material_field(mu, nx, ny, nz)
     mu_over_rho = mu_field / rho_field
     inv_rho = 1.0 / rho_field
+
+    absorbing = _absorbing_spec(opts.get("absorbing"), (nx, ny, nz))
+    if absorbing is not None:
+        c_ref = absorbing["c_ref"]
+        if c_ref is None and absorbing["sigma_max"] is None:
+            c_ref = float(np.sqrt(np.mean(mu_over_rho, dtype=np.float64)))
+        layout = _absorbing_layout(absorbing, (dX, dY, dZ))
+        sig_x, sig_y, sig_z = _absorbing_sigma(absorbing, layout, c_ref)
+        # per-step factors applied to (u_next - u_curr); vel_damp is folded in
+        keep_x = (np.exp(-sig_x * dT) * (1.0 - vel_damp)).astype(np.float32)
+        keep_yz = np.exp(-(sig_y[:, None] + sig_z[None, :]) * dT).astype(np.float32)
+        # The y-z factors are stored per plane with the component axis
+        # expanded, so that NumPy's inner loop runs over a whole plane.
+        plane = (ny - 2, nz - 2, 3)
+        keep_x_i = keep_x[1:-1, None, None, None]
+        keep_yz_i = np.ascontiguousarray(np.broadcast_to(keep_yz[1:-1, 1:-1, None], plane))
+    stretched = absorbing is not None and absorbing["stretch"] > 1.0
+    if stretched:
+        if reproject_every:
+            msg = "reproject_every is not supported with a stretched absorbing layer (stretch > 1)."
+            raise ValueError(msg)
+        (cxp, cxm), (cyp, cym), (czp, czm) = _stretched_laplacian_coefficients(layout[1])
+        cxp, cxm = cxp[:, None, None, None], cxm[:, None, None, None]
+        cyp, cym = (
+            np.ascontiguousarray(np.broadcast_to(a[:, None, None], plane)) for a in (cyp, cym)
+        )
+        czp, czm = (
+            np.ascontiguousarray(np.broadcast_to(a[None, :, None], plane)) for a in (czp, czm)
+        )
 
     eta_field = opts.get("eta", 0.0)
     if np.isscalar(eta_field):
@@ -249,6 +281,27 @@ def shear_fdtd(  # noqa: PLR0912
         np.divide(work, dz2, out=work)
         np.add(lap, work, out=lap)
 
+    def laplacian_slab_stretched(field, lap, work, i0, i1):
+        """Laplacian of the interior planes ``i0 .. i1-1`` on the graded grid."""
+        centre = field[c]
+        np.subtract(field[2:, 1:-1, 1:-1], centre, out=lap)
+        np.multiply(lap, cxp[i0 - 1 : i1 - 1], out=lap)
+        np.subtract(centre, field[:-2, 1:-1, 1:-1], out=work)
+        np.multiply(work, cxm[i0 - 1 : i1 - 1], out=work)
+        np.subtract(lap, work, out=lap)
+        np.subtract(field[1:-1, 2:, 1:-1], centre, out=work)
+        np.multiply(work, cyp, out=work)
+        np.add(lap, work, out=lap)
+        np.subtract(centre, field[1:-1, :-2, 1:-1], out=work)
+        np.multiply(work, cym, out=work)
+        np.subtract(lap, work, out=lap)
+        np.subtract(field[1:-1, 1:-1, 2:], centre, out=work)
+        np.multiply(work, czp, out=work)
+        np.add(lap, work, out=lap)
+        np.subtract(centre, field[1:-1, 1:-1, :-2], out=work)
+        np.multiply(work, czm, out=work)
+        np.subtract(lap, work, out=lap)
+
     def update_planes(task):
         """Advance the interior planes ``lo .. hi-1`` by one step into ``u_next``."""
         (lo, hi), bufs = task
@@ -267,7 +320,11 @@ def shear_fdtd(  # noqa: PLR0912
             else:
                 np.multiply(f0[i0 - 1 : i1 - 1], step_force[0], out=accel)
             np.multiply(accel, inv_rho_i[i0 - 1 : i1 - 1], out=accel)
-            laplacian_slab(u_curr_s, lap, work, two_u)
+            if stretched:
+                laplacian_slab_stretched(u_curr_s, lap, work, i0, i1)
+                np.multiply(u_curr_s[c], 2.0, out=two_u)
+            else:
+                laplacian_slab(u_curr_s, lap, work, two_u)
             np.multiply(lap, mu_over_rho_i[i0 - 1 : i1 - 1], out=lap)
             np.add(lap, accel, out=accel)
 
@@ -277,7 +334,10 @@ def shear_fdtd(  # noqa: PLR0912
                 np.subtract(u_curr_s, u_prev_s, out=vel)
                 np.divide(vel, dT, out=vel)
                 # ``two_u`` is still needed, so ``2 * vel`` goes to a spare array
-                laplacian_slab(vel, lap, work, bufs[5][:m])
+                if stretched:
+                    laplacian_slab_stretched(vel, lap, work, i0, i1)
+                else:
+                    laplacian_slab(vel, lap, work, bufs[5][:m])
                 np.multiply(lap, eta_over_rho_i[i0 - 1 : i1 - 1], out=lap)
                 np.add(accel, lap, out=accel)
 
@@ -287,7 +347,14 @@ def shear_fdtd(  # noqa: PLR0912
             np.subtract(two_u, u_prev_s[c], out=u_next_i)
             np.add(u_next_i, accel, out=u_next_i)
 
-            if vel_damp > 0.0:
+            if absorbing is not None:
+                # u_next = u_curr + (1 - vel_damp) * exp(-sigma dT) * (u_next - u_curr)
+                u_curr_i = u_curr_s[c]
+                np.subtract(u_next_i, u_curr_i, out=u_next_i)
+                np.multiply(u_next_i, keep_x_i[i0 - 1 : i1 - 1], out=u_next_i)
+                np.multiply(u_next_i, keep_yz_i, out=u_next_i)
+                np.add(u_curr_i, u_next_i, out=u_next_i)
+            elif vel_damp > 0.0:
                 # u_next = u_curr + (1 - vel_damp) * (u_next - u_curr)
                 u_curr_i = u_curr_s[c]
                 np.subtract(u_next_i, u_curr_i, out=u_next_i)
@@ -397,6 +464,11 @@ def shear_fdtd_jax(  # noqa: PLR0912
     ``"jax"`` when a force component is a tracer and ``"numpy"`` otherwise,
     so calls without differentiation are unchanged.
 
+    ``opts["absorbing"]`` adds an opt-in absorbing layer on the box faces, see
+    :func:`absorbing_layer`. It is differentiable. With the default strength
+    the damping scales with the mean shear speed, so it depends on ``mu`` and
+    ``rho``. Pass ``sigma_max`` or ``c_ref`` to remove that dependence.
+
     ``opts["checkpoint_every"]`` (a positive int) bounds the memory of
     reverse-mode differentiation. The time loop is divided into segments of
     that many steps, only the state at the start of each segment is stored,
@@ -502,6 +574,28 @@ def shear_fdtd_jax(  # noqa: PLR0912
         eta_over_rho = None
         has_viscosity = False
 
+    absorbing = _absorbing_spec(opts.get("absorbing"), (nx, ny, nz))
+    if absorbing is not None:
+        c_ref = absorbing["c_ref"]
+        if c_ref is None and absorbing["sigma_max"] is None:
+            c_ref = jnp.sqrt(jnp.mean(mu_over_rho))
+        layout = _absorbing_layout(absorbing, (dX, dY, dZ))
+        sig_x, sig_y, sig_z = _absorbing_sigma(absorbing, layout, c_ref)
+        sigma = sig_x[:, None, None] + sig_y[None, :, None] + sig_z[None, None, :]
+        keep = (jnp.exp(-sigma * dT) * (1.0 - vel_damp)).astype(jnp.float32)[..., None]
+    if absorbing is not None and absorbing["stretch"] > 1.0:
+        lap_coefs = [
+            (jnp.asarray(c_plus), jnp.asarray(c_minus))
+            for c_plus, c_minus in _stretched_laplacian_coefficients(layout[1])
+        ]
+
+        def laplacian(field):
+            return _laplacian_center_stretched_jax(field, lap_coefs)
+    else:
+
+        def laplacian(field):
+            return laplacian_center_jax(field, dX, dY, dZ)
+
     u_prev = jnp.zeros((nx, ny, nz, 3), dtype=jnp.float32)
     u_curr = jnp.zeros_like(u_prev)
     mask_center = jnp.zeros((nx, ny, nz), dtype=jnp.float32).at[1:-1, 1:-1, 1:-1].set(1.0)
@@ -576,9 +670,9 @@ def shear_fdtd_jax(  # noqa: PLR0912
         ix = iy = iz = None
 
     def _fdtd_core(u_prev_s, u_curr_s, fx, fy, fz):
-        lap_u_x = laplacian_center_jax(u_curr_s[..., 0], dX, dY, dZ)
-        lap_u_y = laplacian_center_jax(u_curr_s[..., 1], dX, dY, dZ)
-        lap_u_z = laplacian_center_jax(u_curr_s[..., 2], dX, dY, dZ)
+        lap_u_x = laplacian(u_curr_s[..., 0])
+        lap_u_y = laplacian(u_curr_s[..., 1])
+        lap_u_z = laplacian(u_curr_s[..., 2])
 
         accel_x = mu_over_rho * lap_u_x + fx * inv_rho
         accel_y = mu_over_rho * lap_u_y + fy * inv_rho
@@ -586,9 +680,9 @@ def shear_fdtd_jax(  # noqa: PLR0912
 
         if has_viscosity:
             vel_curr = ((u_curr_s - u_prev_s) / dT) * mask_center_4
-            lap_v_x = laplacian_center_jax(vel_curr[..., 0], dX, dY, dZ)
-            lap_v_y = laplacian_center_jax(vel_curr[..., 1], dX, dY, dZ)
-            lap_v_z = laplacian_center_jax(vel_curr[..., 2], dX, dY, dZ)
+            lap_v_x = laplacian(vel_curr[..., 0])
+            lap_v_y = laplacian(vel_curr[..., 1])
+            lap_v_z = laplacian(vel_curr[..., 2])
             accel_x = accel_x + eta_over_rho * lap_v_x
             accel_y = accel_y + eta_over_rho * lap_v_y
             accel_z = accel_z + eta_over_rho * lap_v_z
@@ -601,7 +695,9 @@ def shear_fdtd_jax(  # noqa: PLR0912
             ),
             axis=-1,
         )
-        if has_damping:
+        if absorbing is not None:
+            u_next = u_curr_s + keep * (u_next - u_curr_s)
+        elif has_damping:
             u_next = u_curr_s + (1.0 - vel_damp) * (u_next - u_curr_s)
         u_next = u_next * mask_center_4
         if return_traces:
@@ -973,6 +1069,24 @@ def laplacian_center_jax(field, dX, dY, dZ):
         (field[2:, 1:-1, 1:-1] - 2.0 * field[1:-1, 1:-1, 1:-1] + field[:-2, 1:-1, 1:-1]) / (dX**2)
         + (field[1:-1, 2:, 1:-1] - 2.0 * field[1:-1, 1:-1, 1:-1] + field[1:-1, :-2, 1:-1]) / (dY**2)
         + (field[1:-1, 1:-1, 2:] - 2.0 * field[1:-1, 1:-1, 1:-1] + field[1:-1, 1:-1, :-2]) / (dZ**2)
+    )
+    return jnp.zeros_like(field).at[1:-1, 1:-1, 1:-1].set(lap_inner)
+
+
+def _laplacian_center_stretched_jax(field, coefs):
+    """Laplacian at cell centers on a graded grid (JAX).
+
+    ``coefs`` comes from ``_stretched_laplacian_coefficients``.
+    """
+    (cxp, cxm), (cyp, cym), (czp, czm) = coefs
+    centre = field[1:-1, 1:-1, 1:-1]
+    lap_inner = (
+        cxp[:, None, None] * (field[2:, 1:-1, 1:-1] - centre)
+        - cxm[:, None, None] * (centre - field[:-2, 1:-1, 1:-1])
+        + cyp[None, :, None] * (field[1:-1, 2:, 1:-1] - centre)
+        - cym[None, :, None] * (centre - field[1:-1, :-2, 1:-1])
+        + czp[None, None, :] * (field[1:-1, 1:-1, 2:] - centre)
+        - czm[None, None, :] * (centre - field[1:-1, 1:-1, :-2])
     )
     return jnp.zeros_like(field).at[1:-1, 1:-1, 1:-1].set(lap_inner)
 
@@ -1409,6 +1523,247 @@ def _split_range(start, stop, n_parts):
     n_parts = max(1, min(n_parts, n))
     edges = [start + (n * k) // n_parts for k in range(n_parts + 1)]
     return [(edges[k], edges[k + 1]) for k in range(n_parts)]
+
+
+_ABSORBING_FACES = ("x-", "x+", "y-", "y+", "z-", "z+")
+_ABSORBING_PROFILES = {"linear": 1.0, "quadratic": 2.0, "cubic": 3.0}
+_ABSORBING_KEYS = {"thickness", "faces", "profile", "stretch", "reflection", "sigma_max", "c_ref"}
+
+
+def _absorbing_spec(spec, shape):  # noqa: PLR0912
+    """Validate ``opts["absorbing"]`` and return a normalized dict, or None when off."""
+    if spec is None or spec is False:
+        return None
+    if spec is True:
+        spec = {}
+    elif isinstance(spec, (int, np.integer)):
+        spec = {"thickness": int(spec)}
+    elif not isinstance(spec, dict):
+        msg = "opts['absorbing'] must be None, True, an int (thickness) or a dict."
+        raise TypeError(msg)
+    unknown = set(spec) - _ABSORBING_KEYS
+    if unknown:
+        msg = f"Unknown absorbing option(s) {sorted(unknown)}; allowed: {sorted(_ABSORBING_KEYS)}."
+        raise ValueError(msg)
+
+    thickness = spec.get("thickness", 20)
+    if isinstance(thickness, (int, np.integer)):
+        thickness = (int(thickness),) * 3
+    thickness = tuple(int(t) for t in thickness)
+    if len(thickness) != 3 or min(thickness) < 1:
+        msg = "absorbing thickness must be a positive int or three positive ints (x, y, z)."
+        raise ValueError(msg)
+
+    faces = spec.get("faces", _ABSORBING_FACES)
+    if isinstance(faces, dict):
+        faces = [name for name, on in faces.items() if on]
+    elif isinstance(faces, str):
+        faces = [faces]
+    faces = tuple(faces)
+    bad = set(faces) - set(_ABSORBING_FACES)
+    if bad:
+        msg = f"Unknown absorbing face(s) {sorted(bad)}; allowed: {_ABSORBING_FACES}."
+        raise ValueError(msg)
+    if not faces:
+        return None
+
+    profile = spec.get("profile", "quadratic")
+    if profile != "cosine":
+        power = _ABSORBING_PROFILES.get(profile, profile)
+        if isinstance(power, str) or not float(power) > 0.0:
+            msg = (
+                "absorbing profile must be 'linear', 'quadratic', 'cubic', 'cosine' "
+                "or a positive exponent."
+            )
+            raise ValueError(msg)
+        profile = float(power)
+
+    for axis, name in enumerate("xyz"):
+        n_faces = (f"{name}-" in faces) + (f"{name}+" in faces)
+        if n_faces * thickness[axis] > shape[axis] - 2:
+            msg = (
+                f"absorbing layers on the {name} faces ({n_faces} x {thickness[axis]} voxels) "
+                f"do not fit in {shape[axis]} voxels."
+            )
+            raise ValueError(msg)
+
+    stretch = float(spec.get("stretch", 6.0))
+    if not stretch >= 1.0:
+        msg = "absorbing stretch must be >= 1."
+        raise ValueError(msg)
+    sigma_max = spec.get("sigma_max")
+    reflection = spec.get("reflection", 0.2)
+    if sigma_max is None and not _is_tracer(reflection) and not 0.0 < float(reflection) <= 1.0:
+        msg = "absorbing reflection must lie in (0, 1]."
+        raise ValueError(msg)
+    return {
+        "shape": tuple(shape),
+        "thickness": thickness,
+        "faces": faces,
+        "profile": profile,
+        "stretch": stretch,
+        "reflection": reflection,
+        "sigma_max": sigma_max,
+        "c_ref": spec.get("c_ref"),
+    }
+
+
+def _absorbing_layout(spec, spacing):
+    """Ramp weight (0 outside the layer, 1 at the wall) and cell width along each axis."""
+    weights, widths = [], []
+    for axis, name in enumerate("xyz"):
+        n, thick = spec["shape"][axis], spec["thickness"][axis]
+        depth = np.zeros(n, dtype=np.float64)
+        ramp = np.arange(thick, 0, -1, dtype=np.float64) / thick
+        if f"{name}-" in spec["faces"]:
+            depth[:thick] = ramp
+        if f"{name}+" in spec["faces"]:
+            depth[n - thick :] = ramp[::-1]
+        if spec["profile"] == "cosine":
+            weight = np.sin(0.5 * np.pi * depth) ** 2
+        else:
+            weight = depth ** spec["profile"]
+        weights.append(weight)
+        widths.append(spacing[axis] * (1.0 + (spec["stretch"] - 1.0) * weight))
+    return tuple(weights), tuple(widths)
+
+
+def _absorbing_sigma(spec, layout, c_ref):
+    """Damping rate sigma [1/s] along each axis.
+
+    The arrays are NumPy arrays unless ``c_ref``, ``sigma_max`` or
+    ``reflection`` is a JAX tracer.
+    """
+    weights, widths = layout
+    out = []
+    for axis, name in enumerate("xyz"):
+        weight, width = weights[axis], widths[axis]
+        if spec["sigma_max"] is not None:
+            out.append(spec["sigma_max"] * weight)
+            continue
+        # A plane wave at normal incidence keeps the amplitude
+        # exp(-integral(sigma dx) / c) after crossing one layer twice.
+        thick = spec["thickness"][axis]
+        if f"{name}-" in spec["faces"]:
+            integral = float(np.sum(weight[:thick] * width[:thick]))
+        elif f"{name}+" in spec["faces"]:
+            integral = float(np.sum(weight[-thick:] * width[-thick:]))
+        else:
+            out.append(weight)  # no layer on this axis, the weight is zero
+            continue
+        reflection = spec["reflection"]
+        log_inv_r = -jnp.log(reflection) if _is_tracer(reflection) else -np.log(float(reflection))
+        out.append((c_ref * log_inv_r / integral) * weight)
+    return tuple(out)
+
+
+def _stretched_laplacian_coefficients(widths):
+    """Second-difference weights on the graded grid, for interior nodes only.
+
+    Along an axis with centre-to-centre distances ``d_minus`` and ``d_plus``
+    the second derivative at node i is
+    ``c_plus[i] * (u[i+1] - u[i]) - c_minus[i] * (u[i] - u[i-1])`` with
+    ``c_plus = 2 / ((d_minus + d_plus) * d_plus)`` and
+    ``c_minus = 2 / ((d_minus + d_plus) * d_minus)``.  On a uniform grid both
+    equal ``1 / dx**2``.
+    """
+    out = []
+    for width in widths:
+        dist = 0.5 * (width[1:] + width[:-1])
+        d_minus, d_plus = dist[:-1], dist[1:]
+        c_plus = (2.0 / ((d_minus + d_plus) * d_plus)).astype(np.float32)
+        c_minus = (2.0 / ((d_minus + d_plus) * d_minus)).astype(np.float32)
+        out.append((c_plus, c_minus))
+    return out
+
+
+def absorbing_layer(shape, spacing, dT, c_ref, absorbing=True, vel_damp=0.0):
+    """Geometry and damping of the absorbing layer of ``shear_fdtd``.
+
+    The layer occupies ``thickness`` voxels next to the selected box faces
+    and combines two things.
+
+    - Grid stretching. The cell width grows from the grid spacing at the
+      inner edge of the layer to ``stretch`` times the spacing at the wall,
+      and the Laplacians of the update use the graded spacing. The clamped
+      wall is therefore farther away than the voxel count suggests, which
+      removes most of the wall effect on slow, nearly static motion.
+    - Graded velocity damping. Each step the solvers replace ``u_next`` by
+      ``u_curr + keep * (u_next - u_curr)`` with
+      ``keep = (1 - vel_damp) * exp(-sigma * dT)``, the exact decay of
+      ``dv/dt = -sigma v`` over one step, which is stable for any ``sigma``.
+      The rate ``sigma`` is zero at the inner edge and rises to ``sigma_max``
+      at the wall. In edges and corners the rates of the faces add.
+
+    The walls stay clamped and the force projection is unchanged. The
+    displacement inside the layer lives on the stretched grid, so discard it
+    (see ``interior`` below) before computing strain with the grid spacing,
+    and keep the body force out of the layer.
+
+    ``absorbing`` is ``True`` (defaults), an int (thickness) or a dict with
+
+    - ``thickness`` (20): layer thickness in voxels, an int or ``(tx, ty, tz)``.
+    - ``faces`` (all six): faces with a layer, any of ``"x-", "x+", "y-",
+      "y+", "z-", "z+"`` as a sequence, or a dict of booleans. The other
+      faces stay plain clamped walls.
+    - ``profile`` (``"quadratic"``): ramp of the stretch and of the damping,
+      ``"linear"``, ``"quadratic"``, ``"cubic"``, ``"cosine"`` (raised
+      cosine) or a positive exponent ``p`` for ``depth**p``.
+    - ``stretch`` (6.0): cell width at the wall divided by the grid spacing.
+      1 gives a damping layer on the regular grid.
+    - ``reflection`` (0.2): damping strength, given as the amplitude that a
+      plane wave of speed ``c_ref`` at normal incidence keeps after crossing
+      the layer twice. Smaller values damp harder. 1 switches the damping off.
+    - ``sigma_max``: damping strength given directly in 1/s. Overrides
+      ``reflection``.
+    - ``c_ref``: shear speed [m/s] used with ``reflection``. The solvers
+      default to ``sqrt(mean(mu / rho))``.
+
+    Parameters
+    ----------
+    shape : (nx, ny, nz)
+    spacing : (dX, dY, dZ)
+    dT : float
+    c_ref : float
+        Reference shear speed, used when ``absorbing`` has no ``c_ref`` or
+        ``sigma_max``.
+    absorbing : bool, int or dict
+    vel_damp : float
+
+    Returns
+    -------
+    dict
+        ``keep`` : float32 array (nx, ny, nz), the factor applied by the
+        solvers; it equals ``1 - vel_damp`` outside the layer.
+        ``widths`` : three 1-D arrays, the cell width along each axis.
+        ``interior`` : tuple of three slices selecting the voxels outside
+        the layer.
+
+    """
+    spec = _absorbing_spec(absorbing, shape)
+    if spec is None:
+        return {
+            "keep": np.full(shape, 1.0 - vel_damp, dtype=np.float32),
+            "widths": tuple(np.full(n, float(h)) for n, h in zip(shape, spacing, strict=True)),
+            "interior": (slice(None),) * 3,
+        }
+    if spec["c_ref"] is not None:
+        c_ref = spec["c_ref"]
+    layout = _absorbing_layout(spec, spacing)
+    sig_x, sig_y, sig_z = _absorbing_sigma(spec, layout, c_ref)
+    sigma = sig_x[:, None, None] + sig_y[None, :, None] + sig_z[None, None, :]
+    interior = tuple(
+        slice(
+            spec["thickness"][axis] if f"{name}-" in spec["faces"] else 0,
+            shape[axis] - spec["thickness"][axis] if f"{name}+" in spec["faces"] else shape[axis],
+        )
+        for axis, name in enumerate("xyz")
+    )
+    return {
+        "keep": (np.exp(-sigma * dT) * (1.0 - vel_damp)).astype(np.float32),
+        "widths": layout[1],
+        "interior": interior,
+    }
 
 
 def hann1d(n):
