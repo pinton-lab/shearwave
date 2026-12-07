@@ -19,3 +19,4 @@ docs/
 validation/qiba_run/
 validation/convergence/
 refcheck_results.json
+validation/absorbing_run/
