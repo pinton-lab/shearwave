@@ -53,12 +53,13 @@ import jax
 import jax.numpy as jnp
 from shearwave import shear_fdtd_jax
 
+opts = {"env_t": env_t, "eta": 0.5, "checkpoint_every": 25}
+
+
 def loss(mu):
-    u, v = shear_fdtd_jax(
-        bx, by, bz, rho, mu, dX, dY, dZ, dT, nT,
-        opts={"env_t": env_t, "eta": 0.5, "checkpoint_every": 25},
-    )
+    u, v = shear_fdtd_jax(bx, by, bz, rho, mu, dX, dY, dZ, dT, nT, opts=opts)
     return jnp.sum((u[..., 0] - u_measured) ** 2)
+
 
 grad_mu = jax.grad(loss)(mu)  # same shape as mu
 ```
