@@ -86,6 +86,15 @@ exact for uniform `mu` but gives wrong reflection at a change of `mu`.
 `div(mu (grad u + grad u^T))`, with `mu` and `eta` averaged to the cell faces
 (`opts["face_average"]`, harmonic by default). See `validation/VARIABLE_MU.md`.
 
+## Internal boundaries from a mask (NumPy and JAX solvers)
+
+`opts["domain"]` (a boolean mask) confines the medium to a region, with
+`opts["domain_bc"] = "clamped"` (default) or `"slip"` on its surface.
+`compute_strain_tensor(..., domain=mask)` uses one-sided differences at the
+wall. The slip wall with the conservative form is a zero-flux wall, which
+differs from a traction-free wall on curved surfaces. See
+`validation/DOMAIN_BOUNDARIES.md`.
+
 ## Absorbing layer (NumPy and JAX solvers)
 
 The box walls are clamped. `opts["absorbing"]` adds a layer next to the walls

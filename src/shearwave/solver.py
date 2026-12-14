@@ -100,6 +100,18 @@ def shear_fdtd(  # noqa: PLR0912
             sqrt(2) is always sufficient.
           - face_average ("harmonic") - "harmonic" or "arithmetic" average
             of mu and eta at the cell faces, for the two forms above.
+          - domain (None) - boolean array (nx, ny, nz), True inside the
+            region Omega where the medium moves. The displacement is zero
+            outside. With a domain, mu_form defaults to "conservative"
+            ("local" is not available), and the force is still projected
+            on the whole box.
+          - domain_bc ("clamped") - condition on the surface of the domain.
+            "clamped": no slip, the displacement is zero in the cells
+            outside. "slip": free slip, no stress crosses the faces between
+            the domain and the outside, and the component of the
+            displacement along the surface normal is removed in the
+            boundary cells after each step. The normal is the gradient of
+            the mask smoothed with a Gaussian of one cell.
           - verbose (False)
           - progress_every (max(1, n_steps//10))
     callback : callable(it, u_center), optional
@@ -204,7 +216,8 @@ def shear_fdtd(  # noqa: PLR0912
         eta_over_rho = None
         has_viscosity = False
 
-    mu_form, face_average = _mu_form_options(opts)
+    domain = _domain_spec(opts, (nx, ny, nz), (dX, dY, dZ))
+    mu_form, face_average = _mu_form_options(opts, domain)
     face_form = mu_form != "local"
     if face_form:
         if stretched:
@@ -212,13 +225,10 @@ def shear_fdtd(  # noqa: PLR0912
             raise ValueError(msg)
         spacing = (dX, dY, dZ)
         symmetric = mu_form == "symmetric"
-        mu_faces = face_average_fields(mu_field, face_average)
-        eta_faces = face_average_fields(eta_field, face_average) if has_viscosity else None
-        mu_cross = eta_cross = None
-        if symmetric:
-            mu_cross = cross_term_modulus(mu_field, mu_faces, face_average)
-            if has_viscosity:
-                eta_cross = cross_term_modulus(eta_field, eta_faces, face_average)
+        mu_faces, mu_cross = _face_coefficients(mu_field, face_average, symmetric, domain)
+        eta_faces = eta_cross = None
+        if has_viscosity:
+            eta_faces, eta_cross = _face_coefficients(eta_field, face_average, symmetric, domain)
 
         def stress_slab(field, a, i0, i1, faces, cells):
             """div(stress) / rho on the planes i0 .. i1-1; ``field`` holds the planes from ``a``.
@@ -234,6 +244,11 @@ def shear_fdtd(  # noqa: PLR0912
                 mu_cells=None if cells is None else cells[lo:hi],
             )
             return div[i0 - lo - 1 : i1 - lo - 1]
+
+    if domain is not None:
+        interior_3 = (slice(1, -1),) * 3
+        omega_i = domain["omega"][interior_3][..., None].astype(np.float32)
+        normals_i = None if domain["normals"] is None else domain["normals"][interior_3]
 
     # Cell-centered displacement history (central difference scheme)
     u_prev = np.zeros((nx, ny, nz, 3), dtype=np.float32)
@@ -423,6 +438,13 @@ def shear_fdtd(  # noqa: PLR0912
                 np.multiply(u_next_i, one_minus_damp, out=u_next_i)
                 np.add(u_curr_i, u_next_i, out=u_next_i)
 
+            if domain is not None:
+                # zero outside the domain; free slip removes the normal component
+                np.multiply(u_next_i, omega_i[i0 - 1 : i1 - 1], out=u_next_i)
+                if normals_i is not None:
+                    nrm = normals_i[i0 - 1 : i1 - 1]
+                    u_next_i -= nrm * np.sum(nrm * u_next_i, axis=-1, keepdims=True)
+
     ranges = _split_range(1, nx - 1, _resolve_threads(n_threads, nx * ny * nz))
     tasks = [(rng, make_buffers()) for rng in ranges]
     pool = ThreadPoolExecutor(len(tasks)) if len(tasks) > 1 else None
@@ -534,6 +556,10 @@ def shear_fdtd_jax(  # noqa: PLR0912
     ``opts["mu_form"]`` (``"local"``, ``"conservative"`` or ``"symmetric"``)
     and ``opts["face_average"]`` act as in :func:`shear_fdtd`. They are
     differentiable with respect to ``mu`` and ``eta``.
+
+    ``opts["domain"]`` (a boolean mask) and ``opts["domain_bc"]``
+    (``"clamped"`` or ``"slip"``) confine the medium to a region, as in
+    :func:`shear_fdtd`. The mask is a constant of the differentiation.
 
     ``opts["checkpoint_every"]`` (a positive int) bounds the memory of
     reverse-mode differentiation. The time loop is divided into segments of
@@ -662,21 +688,24 @@ def shear_fdtd_jax(  # noqa: PLR0912
         def laplacian(field):
             return laplacian_center_jax(field, dX, dY, dZ)
 
-    mu_form, face_average = _mu_form_options(opts)
+    domain = _domain_spec(opts, (nx, ny, nz), (dX, dY, dZ))
+    mu_form, face_average = _mu_form_options(opts, domain)
     face_form = mu_form != "local"
+    if domain is not None:
+        omega_4 = jnp.asarray(domain["omega"][..., None], dtype=jnp.float32)
+        normals_4 = None if domain["normals"] is None else jnp.asarray(domain["normals"])
     if face_form:
         if absorbing is not None and absorbing["stretch"] > 1.0:
             msg = "mu_form other than 'local' is not supported with a stretched absorbing layer."
             raise ValueError(msg)
         spacing = (dX, dY, dZ)
         symmetric = mu_form == "symmetric"
-        mu_faces = face_average_fields(mu_field, face_average, xp=jnp)
-        eta_faces = face_average_fields(eta_field, face_average, xp=jnp) if has_viscosity else None
-        mu_cross = eta_cross = None
-        if symmetric:
-            mu_cross = cross_term_modulus(mu_field, mu_faces, face_average, xp=jnp)
-            if has_viscosity:
-                eta_cross = cross_term_modulus(eta_field, eta_faces, face_average, xp=jnp)
+        mu_faces, mu_cross = _face_coefficients(mu_field, face_average, symmetric, domain, xp=jnp)
+        eta_faces = eta_cross = None
+        if has_viscosity:
+            eta_faces, eta_cross = _face_coefficients(
+                eta_field, face_average, symmetric, domain, xp=jnp
+            )
         pad_interior = ((1, 1), (1, 1), (1, 1), (0, 0))
         inv_rho_4 = inv_rho[..., None]
 
@@ -770,6 +799,10 @@ def shear_fdtd_jax(  # noqa: PLR0912
         elif has_damping:
             u_next = u_curr_s + (1.0 - vel_damp) * (u_next - u_curr_s)
         u_next = u_next * mask_center_4
+        if domain is not None:
+            u_next = u_next * omega_4
+            if normals_4 is not None:
+                u_next = u_next - normals_4 * jnp.sum(normals_4 * u_next, axis=-1, keepdims=True)
         if return_traces:
             traces_t = u_next[ix, iy, iz, 2]
         else:
@@ -1639,16 +1672,126 @@ _ABSORBING_PROFILES = {"linear": 1.0, "quadratic": 2.0, "cubic": 3.0}
 _ABSORBING_KEYS = {"thickness", "faces", "profile", "stretch", "reflection", "sigma_max", "c_ref"}
 
 
-def _mu_form_options(opts):
-    mu_form = opts.get("mu_form", "local")
+def _mu_form_options(opts, domain=None):
+    mu_form = opts.get("mu_form")
+    if mu_form is None:
+        mu_form = "local" if domain is None else "conservative"
     if mu_form not in {"local", "conservative", "symmetric"}:
         msg = "opts['mu_form'] must be 'local', 'conservative' or 'symmetric'."
+        raise ValueError(msg)
+    if domain is not None and mu_form == "local":
+        msg = "opts['domain'] needs mu_form 'conservative' or 'symmetric'."
         raise ValueError(msg)
     face_average = opts.get("face_average", "harmonic")
     if face_average not in {"harmonic", "arithmetic"}:
         msg = "opts['face_average'] must be 'harmonic' or 'arithmetic'."
         raise ValueError(msg)
     return mu_form, face_average
+
+
+def _smooth_mask(mask, sigma=1.0):
+    """Gaussian filter of a mask along the three axes (cut at 4 sigma, edge values mirrored)."""
+    radius = int(4.0 * sigma + 0.5)
+    offsets = np.arange(-radius, radius + 1)
+    kernel = np.exp(-0.5 * (offsets / sigma) ** 2)
+    kernel /= kernel.sum()
+    out = mask.astype(np.float64)
+    for axis in range(3):
+        pad = [(0, 0)] * 3
+        pad[axis] = (radius, radius)
+        padded = np.pad(out, pad, mode="symmetric")
+        n = out.shape[axis]
+        acc = np.zeros_like(out)
+        for k, weight in enumerate(kernel):
+            sl = [slice(None)] * 3
+            sl[axis] = slice(k, k + n)
+            acc += weight * padded[tuple(sl)]
+        out = acc
+    return out
+
+
+def domain_boundary(omega, spacing=(1.0, 1.0, 1.0)):
+    """Boundary cells of a domain mask and their outward unit normals.
+
+    A boundary cell is a cell of the domain with at least one of its six
+    neighbours outside. The normal is minus the normalized gradient of the
+    mask smoothed with a Gaussian of one cell.
+
+    Returns
+    -------
+    boundary : bool array (nx, ny, nz)
+    normals : float32 array (nx, ny, nz, 3), zero away from the boundary cells
+
+    """
+    omega = np.asarray(omega, dtype=bool)
+    inside = omega.copy()
+    for axis in range(3):
+        for shift in (1, -1):
+            neighbour = np.roll(omega, shift, axis)
+            edge = [slice(None)] * 3
+            edge[axis] = 0 if shift == 1 else -1
+            neighbour[tuple(edge)] = False
+            inside &= neighbour
+    boundary = omega & ~inside
+    smooth = _smooth_mask(omega)
+    grad = np.stack([np.gradient(smooth, axis=a) / spacing[a] for a in range(3)], axis=-1)
+    norm = np.linalg.norm(grad, axis=-1, keepdims=True) + 1e-12
+    normals = np.where(boundary[..., None], -grad / norm, 0.0).astype(np.float32)
+    return boundary, normals
+
+
+def _domain_spec(opts, shape, spacing):
+    omega = opts.get("domain")
+    bc = opts.get("domain_bc", "clamped")
+    if bc not in {"clamped", "slip"}:
+        msg = "opts['domain_bc'] must be 'clamped' or 'slip'."
+        raise ValueError(msg)
+    if omega is None:
+        return None
+    omega = np.array(omega, dtype=bool)
+    if omega.shape != tuple(shape):
+        msg = f"opts['domain'] must have shape {tuple(shape)}, got {omega.shape}."
+        raise ValueError(msg)
+    # the outer layer of the box stays clamped
+    for axis in range(3):
+        edge = [slice(None)] * 3
+        for index in (0, -1):
+            edge[axis] = index
+            omega[tuple(edge)] = False
+    normals = domain_boundary(omega, spacing)[1] if bc == "slip" else None
+    return {"omega": omega, "bc": bc, "normals": normals}
+
+
+def _face_coefficients(field, face_average, symmetric, domain, xp=np):
+    """Face values of ``field`` and, for the symmetric form, the cell values of the additional part.
+
+    With a domain, a face between two cells of the domain keeps its average.
+    A face between the domain and the outside has the value of the inside
+    cell for "clamped" (the outside cell holds a zero displacement) and zero
+    for "slip" (no stress crosses the surface). Other faces are zero.
+    """
+    faces = face_average_fields(field, face_average, xp=xp)
+    if domain is not None:
+        omega = domain["omega"]
+        for axis in range(3):
+            lo = [slice(None)] * 3
+            hi = [slice(None)] * 3
+            lo[axis], hi[axis] = slice(None, -1), slice(1, None)
+            lo, hi = tuple(lo), tuple(hi)
+            a, b = omega[lo], omega[hi]
+            if domain["bc"] == "slip":
+                faces[axis] = xp.where(a & b, faces[axis], 0.0)
+            else:
+                inside = xp.where(a, field[lo], field[hi])
+                faces[axis] = xp.where(a & b, faces[axis], xp.where(a ^ b, inside, 0.0))
+    cells = None
+    if symmetric:
+        if domain is None:
+            cells = cross_term_modulus(field, faces, face_average, xp=xp)
+        else:
+            # the smallest face value keeps the operator negative semi-definite
+            cells = cross_term_modulus(xp.where(domain["omega"], field, 0.0), faces, xp=xp)
+    return faces, cells
 
 
 def face_average_fields(field, average="harmonic", xp=np):
