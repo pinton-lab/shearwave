@@ -104,6 +104,14 @@ divergence-free at the cost of one Poisson solve per step. The default
 (`"force"`) is the scheme as before. See `validation/DOMAIN_PROJECTION.md`
 for when the difference matters.
 
+## Fluid regions
+
+Cells with `mu = 0`, run with `mu_form = "symmetric"` and
+`incompressible = "acc"`, act as an inviscid fluid: no shear stress crosses
+the interface and the pressure transmits the normal stress. The fluid
+displacement itself has odd-even content and should be excluded from strain
+metrics. See `validation/FLUID_REGIONS.md`.
+
 ## Absorbing layer (NumPy and JAX solvers)
 
 The box walls are clamped. `opts["absorbing"]` adds a layer next to the walls
