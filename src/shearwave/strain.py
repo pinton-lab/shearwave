@@ -20,11 +20,19 @@ def compute_strain_tensor(
     dX: float,
     dY: float,
     dZ: float,
+    domain: NDArray[np.bool_] | None = None,
 ) -> NDArray[np.floating]:
     """Compute the symmetric strain tensor from a displacement field.
 
     Uses central differences (via ``gradient_center``) to compute spatial
     derivatives of the displacement vector ``(ux, uy, uz)``.
+
+    With ``domain`` (a boolean mask, for runs with ``opts["domain"]`` and
+    free slip), differences are only taken between cells of the domain: the
+    derivative is one-sided in a cell with one neighbour outside, and zero
+    with both neighbours outside or outside the domain. The tangential
+    displacement is discontinuous at a slip wall, so a central difference
+    across the wall would not be a strain of the medium.
 
     Parameters
     ----------
@@ -54,9 +62,18 @@ def compute_strain_tensor(
     epsilon = np.zeros((nx, ny, nz, 6), dtype=dtype)
 
     # Diagonal: eps_ii = du_i / dx_i
-    dux_dx, dux_dy, dux_dz = gradient_center(ux, dX, dY, dZ)
-    duy_dx, duy_dy, duy_dz = gradient_center(uy, dX, dY, dZ)
-    duz_dx, duz_dy, duz_dz = gradient_center(uz, dX, dY, dZ)
+    if domain is None:
+        dux_dx, dux_dy, dux_dz = gradient_center(ux, dX, dY, dZ)
+        duy_dx, duy_dy, duy_dz = gradient_center(uy, dX, dY, dZ)
+        duz_dx, duz_dy, duz_dz = gradient_center(uz, dX, dY, dZ)
+    else:
+        domain = np.asarray(domain, dtype=bool)
+        if domain.shape != ux.shape:
+            msg = f"domain must have shape {ux.shape}, got {domain.shape}."
+            raise ValueError(msg)
+        dux_dx, dux_dy, dux_dz = _gradient_in_domain(ux, domain, (dX, dY, dZ))
+        duy_dx, duy_dy, duy_dz = _gradient_in_domain(uy, domain, (dX, dY, dZ))
+        duz_dx, duz_dy, duz_dz = _gradient_in_domain(uz, domain, (dX, dY, dZ))
 
     epsilon[..., 0] = dux_dx  # eps_xx
     epsilon[..., 1] = duy_dy  # eps_yy
@@ -68,6 +85,28 @@ def compute_strain_tensor(
     epsilon[..., 5] = dux_dy + duy_dx  # gamma_xy
 
     return epsilon
+
+
+def _gradient_in_domain(
+    f: NDArray[np.floating], domain: NDArray[np.bool_], spacing: tuple[float, float, float]
+) -> list[NDArray[np.floating]]:
+    """Gradient of ``f`` using only differences between neighbouring cells of ``domain``."""
+    out = []
+    for axis, d in enumerate(spacing):
+        hi = [slice(None)] * 3
+        lo = [slice(None)] * 3
+        hi[axis], lo[axis] = slice(1, None), slice(None, -1)
+        hi, lo = tuple(hi), tuple(lo)
+        pair = domain[hi] & domain[lo]  # both cells of the face are in the domain
+        diff = np.where(pair, f[hi] - f[lo], 0.0)
+        total = np.zeros(f.shape, dtype=diff.dtype)
+        count = np.zeros(f.shape, dtype=np.int8)
+        total[lo] += diff  # forward difference of the lower cell
+        total[hi] += diff  # backward difference of the upper cell
+        count[lo] += pair
+        count[hi] += pair
+        out.append(total / (np.maximum(count, 1) * d))
+    return out
 
 
 def compute_strain_invariants(
