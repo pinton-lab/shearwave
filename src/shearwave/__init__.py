@@ -19,6 +19,7 @@ from .acoustic_strain import (
 )
 from .radiation_force import compute_radiation_force, compute_radiation_force_velocity
 from .solver import (
+    DomainProjector,
     absorbing_layer,
     cross_term_modulus,
     divergence_center,
@@ -49,6 +50,7 @@ __all__ = [
     "compute_strain_tensor",
     "cross_term_modulus",
     "divergence_center",
+    "DomainProjector",
     "domain_boundary",
     "elastic_solve_static",
     "face_average_fields",

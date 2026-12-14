@@ -16,8 +16,8 @@ acoustoelastic-inversion project and reuses the face coefficients of
 - With a domain, `mu_form` defaults to `"conservative"`. `"local"` raises.
 - `compute_strain_tensor(..., domain=mask)` takes differences only between
   cells of the domain (one-sided at the wall), for use with slip.
-- The force is still projected on the whole box. The projection on the masked
-  domain is item 4 of the plan.
+- The force is projected on the domain by default
+  (`opts["force_projection"]`, see `DOMAIN_PROJECTION.md`).
 - Without `opts["domain"]` nothing changes.
 - Differentiable in JAX with respect to `mu`, `eta` and the force. The mask is
   a constant.

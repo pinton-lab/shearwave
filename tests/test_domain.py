@@ -92,7 +92,7 @@ def test_operator_in_a_domain_is_self_adjoint_and_negative(bc, symmetric):
 def test_box_domain_clamped_equals_the_conservative_run():
     omega = np.ones(SHAPE, bool)
     ref = _run(shear_fdtd, mu_form="conservative")
-    got = _run(shear_fdtd, domain=omega)
+    got = _run(shear_fdtd, domain=omega, force_projection="box")
     np.testing.assert_allclose(got, ref, rtol=0, atol=1e-6 * np.abs(ref).max())
 
 
@@ -155,9 +155,12 @@ def test_jax_gradient_with_a_slip_domain():
     d_mu = jnp.asarray(rng.standard_normal(SHAPE).astype(np.float32)) * 30.0
     d_b = jnp.asarray(rng.standard_normal(SHAPE).astype(np.float32)) * 30.0
     g_mu, g_b = jax.grad(loss, argnums=(0, 1))(mu0, bx0)
-    _, jvp = jax.jvp(loss, (mu0, bx0), (d_mu, d_b))
+    # central difference: the domain projection has no forward-mode derivative
+    eps = 1e-2
+    hi = loss(mu0 + eps * d_mu, bx0 + eps * d_b)
+    lo = loss(mu0 - eps * d_mu, bx0 - eps * d_b)
     vjp = float(jnp.vdot(g_mu, d_mu) + jnp.vdot(g_b, d_b))
-    assert vjp == pytest.approx(float(jvp), rel=5e-3)
+    assert vjp == pytest.approx(float(hi - lo) / (2 * eps), rel=2e-2)
 
 
 def test_strain_in_a_domain_is_one_sided_at_the_wall():
