@@ -20,8 +20,10 @@ from .acoustic_strain import (
 from .radiation_force import compute_radiation_force, compute_radiation_force_velocity
 from .solver import (
     absorbing_layer,
+    cross_term_modulus,
     divergence_center,
     elastic_solve_static,
+    face_average_fields,
     gradient_center,
     hann1d,
     laplacian_center,
@@ -29,6 +31,7 @@ from .solver import (
     project_vector_field,
     shear_fdtd,
     shear_fdtd_jax,
+    stress_divergence,
 )
 from .strain import compute_strain_invariants, compute_strain_tensor
 
@@ -43,8 +46,10 @@ __all__ = [
     "compute_radiation_force_velocity",
     "compute_strain_invariants",
     "compute_strain_tensor",
+    "cross_term_modulus",
     "divergence_center",
     "elastic_solve_static",
+    "face_average_fields",
     "gradient_center",
     "hann1d",
     "laplacian_center",
@@ -52,4 +57,5 @@ __all__ = [
     "project_vector_field",
     "shear_fdtd",
     "shear_fdtd_jax",
+    "stress_divergence",
 ]
