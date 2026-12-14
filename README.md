@@ -95,6 +95,15 @@ wall. The slip wall with the conservative form is a zero-flux wall, which
 differs from a traction-free wall on curved surfaces. See
 `validation/DOMAIN_BOUNDARIES.md`.
 
+## Projection on a domain and incompressible steps (NumPy and JAX solvers)
+
+With `opts["domain"]` the force is made divergence-free on the domain
+(`DomainProjector`, `opts["force_projection"]`). `opts["incompressible"] =
+"acc"` projects the acceleration of each step, which keeps the displacement
+divergence-free at the cost of one Poisson solve per step. The default
+(`"force"`) is the scheme as before. See `validation/DOMAIN_PROJECTION.md`
+for when the difference matters.
+
 ## Absorbing layer (NumPy and JAX solvers)
 
 The box walls are clamped. `opts["absorbing"]` adds a layer next to the walls

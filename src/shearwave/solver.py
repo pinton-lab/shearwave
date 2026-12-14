@@ -103,8 +103,8 @@ def shear_fdtd(  # noqa: PLR0912
           - domain (None) - boolean array (nx, ny, nz), True inside the
             region Omega where the medium moves. The displacement is zero
             outside. With a domain, mu_form defaults to "conservative"
-            ("local" is not available), and the force is still projected
-            on the whole box.
+            ("local" is not available) and the force is projected on the
+            domain (force_projection).
           - domain_bc ("clamped") - condition on the surface of the domain.
             "clamped": no slip, the displacement is zero in the cells
             outside. "slip": free slip, no stress crosses the faces between
@@ -112,6 +112,23 @@ def shear_fdtd(  # noqa: PLR0912
             displacement along the surface normal is removed in the
             boundary cells after each step. The normal is the gradient of
             the mask smoothed with a Gaussian of one cell.
+          - slip_normal_removal (True) - False skips the removal of the
+            normal component at a slip wall. With incompressible "acc"
+            the projection already removes the flux through the surface,
+            and the removal step adds divergence in the boundary cells.
+          - force_projection - "box": the force is made divergence-free on
+            the whole box (default without a domain, the scheme as
+            before). "domain": on the domain, with no flux through its
+            surface, see :class:`DomainProjector` (default with a domain).
+          - incompressible ("force") - "force": only the force is
+            projected. "acc": the acceleration of each step is projected
+            with :class:`DomainProjector`, so the displacement stays
+            discretely divergence-free. One Poisson solve per step.
+          - projection_tol (1e-8), projection_max_iters (4000),
+            projection_precondition (True) - conjugate gradients of
+            :class:`DomainProjector`.
+          - projection_stats (None) - a dict that receives the number of
+            calls, the iterations and the largest final residual.
           - verbose (False)
           - progress_every (max(1, n_steps//10))
     callback : callable(it, u_center), optional
@@ -218,6 +235,13 @@ def shear_fdtd(  # noqa: PLR0912
 
     domain = _domain_spec(opts, (nx, ny, nz), (dX, dY, dZ))
     mu_form, face_average = _mu_form_options(opts, domain)
+    incompressible, force_projection = _incompressible_options(opts, domain)
+    projector_args = {
+        "domain": None if domain is None else domain["omega"],
+        "tol": float(opts.get("projection_tol", 1e-8)),
+        "max_iters": int(opts.get("projection_max_iters", 4000)),
+        "precondition": bool(opts.get("projection_precondition", True)),
+    }
     face_form = mu_form != "local"
     if face_form:
         if stretched:
@@ -276,7 +300,21 @@ def shear_fdtd(  # noqa: PLR0912
         u_prev = u_curr - dT * initial_v
         u_prev *= mask_center[Ellipsis, None]
 
+    force_projector = None
+    if force_projection == "domain":
+        force_projector = DomainProjector((nx, ny, nz), (dX, dY, dZ), **projector_args)
+    acc_projector = None
+    if incompressible == "acc":
+        acc_projector = DomainProjector(
+            (nx, ny, nz), (dX, dY, dZ), warm_start=True, **projector_args
+        )
+        accel_all = np.zeros((nx, ny, nz, 3), dtype=np.float64)
+
     def project_force(fx, fy, fz):
+        if force_projector is not None:
+            out = force_projector(np.stack((fx, fy, fz), axis=-1))
+            out = out.astype(np.float32)
+            return out[..., 0], out[..., 1], out[..., 2]
         fx = fx.astype(np.float32, copy=True)
         fy = fy.astype(np.float32, copy=True)
         fz = fz.astype(np.float32, copy=True)
@@ -418,6 +456,11 @@ def shear_fdtd(  # noqa: PLR0912
                     np.multiply(lap, eta_over_rho_i[i0 - 1 : i1 - 1], out=lap)
                 np.add(accel, lap, out=accel)
 
+            if acc_projector is not None:
+                # the step is completed after the projection of the acceleration
+                accel_all[i0:i1, 1:-1, 1:-1] = accel
+                continue
+
             # u_next = 2 u_curr - u_prev + dt^2 accel
             u_next_i = u_next[i0:i1, 1:-1, 1:-1]
             np.multiply(accel, dt2, out=accel)
@@ -461,6 +504,22 @@ def shear_fdtd(  # noqa: PLR0912
         else:
             list(pool.map(update_planes, tasks))
 
+        if acc_projector is not None:
+            # u_next = 2 u_curr - u_prev + dt^2 P(accel), then damping and the walls
+            accel_p = acc_projector(accel_all)[c]
+            step_i = (u_curr[c] - u_prev[c]) + dt2 * accel_p
+            if absorbing is not None:
+                step_i *= keep_x_i
+                step_i *= keep_yz_i
+            elif vel_damp > 0.0:
+                step_i *= one_minus_damp
+            next_i = u_curr[c] + step_i
+            if domain is not None:
+                next_i *= omega_i
+                if normals_i is not None:
+                    next_i -= normals_i * np.sum(normals_i * next_i, axis=-1, keepdims=True)
+            u_next[c] = next_i
+
         # zero-Dirichlet box walls
         u_next[0] = 0.0
         u_next[-1] = 0.0
@@ -489,6 +548,15 @@ def shear_fdtd(  # noqa: PLR0912
 
     if pool is not None:
         pool.shutdown()
+
+    if isinstance(opts.get("projection_stats"), dict):
+        for name, proj in (("force", force_projector), ("acc", acc_projector)):
+            if proj is not None:
+                opts["projection_stats"][name] = {
+                    "calls": proj.calls,
+                    "iterations": proj.total_iters,
+                    "worst_residual": proj.worst_residual,
+                }
 
     u_center = u_curr.copy()
     v_center = (u_curr - u_prev) / dT
@@ -560,6 +628,13 @@ def shear_fdtd_jax(  # noqa: PLR0912
     ``opts["domain"]`` (a boolean mask) and ``opts["domain_bc"]``
     (``"clamped"`` or ``"slip"``) confine the medium to a region, as in
     :func:`shear_fdtd`. The mask is a constant of the differentiation.
+
+    ``opts["force_projection"]`` and ``opts["incompressible"]`` act as in
+    :func:`shear_fdtd`. The JAX projection runs in single precision with the
+    relative tolerance ``opts["projection_tol_jax"]`` (default 1e-6). It
+    supports reverse-mode differentiation (the projector is self-adjoint) and
+    not forward mode. With ``"acc"`` each step of the backward pass solves
+    one more Poisson problem.
 
     ``opts["checkpoint_every"]`` (a positive int) bounds the memory of
     reverse-mode differentiation. The time loop is divided into segments of
@@ -690,6 +765,13 @@ def shear_fdtd_jax(  # noqa: PLR0912
 
     domain = _domain_spec(opts, (nx, ny, nz), (dX, dY, dZ))
     mu_form, face_average = _mu_form_options(opts, domain)
+    incompressible, force_projection = _incompressible_options(opts, domain)
+    projector_args = {
+        "domain": None if domain is None else domain["omega"],
+        "tol": float(opts.get("projection_tol", 1e-8)),
+        "max_iters": int(opts.get("projection_max_iters", 4000)),
+        "precondition": bool(opts.get("projection_precondition", True)),
+    }
     face_form = mu_form != "local"
     if domain is not None:
         omega_4 = jnp.asarray(domain["omega"][..., None], dtype=jnp.float32)
@@ -734,9 +816,31 @@ def shear_fdtd_jax(  # noqa: PLR0912
             raise ValueError(msg)
         u_prev = (u_curr - dT * initial_v) * mask_center_4
 
+    project_domain = None
+    if force_projection == "domain" or incompressible == "acc":
+        project_domain = _domain_projector_jax(
+            (nx, ny, nz),
+            (dX, dY, dZ),
+            projector_args["domain"],
+            max(projector_args["tol"], float(opts.get("projection_tol_jax", 1e-6))),
+            projector_args["max_iters"],
+            projector_args["precondition"],
+        )
+
+    def project_in_domain(fx_in, fy_in, fz_in):
+        out = project_domain(jnp.stack((fx_in, fy_in, fz_in), axis=-1))
+        return out[..., 0], out[..., 1], out[..., 2]
+
     # Pre-compute or transpose body forces for scan
     if use_precomputed_projection:
-        if projection == "numpy":
+        if force_projection == "domain" and projection == "numpy":
+            out = DomainProjector((nx, ny, nz), (dX, dY, dZ), **projector_args)(
+                np.stack((bx_3d, by_3d, bz_3d), axis=-1)
+            )
+            fx0, fy0, fz0 = (jnp.asarray(out[..., a], dtype=jnp.float32) for a in range(3))
+        elif force_projection == "domain" and projection == "jax":
+            fx0, fy0, fz0 = project_in_domain(bx_3d, by_3d, bz_3d)
+        elif projection == "numpy":
             fx0_np, fy0_np, fz0_np = project_vector_field(
                 bx_3d,
                 by_3d,
@@ -793,6 +897,8 @@ def shear_fdtd_jax(  # noqa: PLR0912
         if has_viscosity:
             vel_curr = ((u_curr_s - u_prev_s) / dT) * mask_center_4
             accel = accel + stress_term(vel_curr, eta_faces, eta_cross)
+        if incompressible == "acc":
+            accel = project_domain(accel)
         u_next = 2.0 * u_curr_s - u_prev_s + dt2 * accel
         if absorbing is not None:
             u_next = u_curr_s + keep * (u_next - u_curr_s)
@@ -829,6 +935,9 @@ def shear_fdtd_jax(  # noqa: PLR0912
             accel_y = accel_y + eta_over_rho * lap_v_y
             accel_z = accel_z + eta_over_rho * lap_v_z
 
+        if incompressible == "acc":
+            accel_x, accel_y, accel_z = project_in_domain(accel_x, accel_y, accel_z)
+
         u_next = jnp.stack(
             (
                 2.0 * u_curr_s[..., 0] - u_prev_s[..., 0] + dt2 * accel_x,
@@ -852,6 +961,8 @@ def shear_fdtd_jax(  # noqa: PLR0912
         """Project a time-dependent force at one step."""
         if projection == "none":
             return fx_in * mask_center, fy_in * mask_center, fz_in * mask_center
+        if force_projection == "domain":
+            return project_in_domain(fx_in, fy_in, fz_in)
         return project_vector_field_jax(
             fx_in,
             fy_in,
@@ -1672,6 +1783,311 @@ _ABSORBING_PROFILES = {"linear": 1.0, "quadratic": 2.0, "cubic": 3.0}
 _ABSORBING_KEYS = {"thickness", "faces", "profile", "stretch", "reflection", "sigma_max", "c_ref"}
 
 
+def _dilate(mask):
+    """Return the mask extended to the six neighbours of its cells."""
+    out = mask.copy()
+    for axis in range(3):
+        hi = [slice(None)] * 3
+        lo = [slice(None)] * 3
+        hi[axis], lo[axis] = slice(1, None), slice(None, -1)
+        out[tuple(hi)] |= mask[tuple(lo)]
+        out[tuple(lo)] |= mask[tuple(hi)]
+    return out
+
+
+def _central_zero(f, axis, h, xp=np):
+    """Central difference along ``axis`` with zero values outside the array."""
+    pad = [(0, 0)] * f.ndim
+    pad[axis] = (1, 1)
+    g = xp.pad(f, pad)
+    up = [slice(None)] * f.ndim
+    dn = [slice(None)] * f.ndim
+    up[axis], dn[axis] = slice(2, None), slice(None, -2)
+    return (g[tuple(up)] - g[tuple(dn)]) / (2.0 * h)
+
+
+class DomainProjector:
+    """Divergence-free projection on a masked domain, ``P = I - D^T (D D^T)^+ D``.
+
+    ``D f`` is the central-difference divergence of ``f`` restricted to the
+    domain Omega, evaluated on Omega dilated by one cell. ``P f`` is then
+    divergence-free in Omega and has no flux through its surface. ``P`` is an
+    orthogonal projector, so it is its own adjoint. Without a mask the domain
+    is the interior of the box and the divergence is evaluated there, which
+    is the operator of :func:`project_vector_field`.
+
+    The system ``(D D^T) p = D f`` is solved by conjugate gradients in double
+    precision, optionally preconditioned with the inverse of the symbol of
+    ``D D^T`` on the periodic box (two FFTs per iteration).
+
+    Parameters
+    ----------
+    shape : (nx, ny, nz)
+    spacing : (dX, dY, dZ)
+    domain : bool array, optional
+    tol : float
+        Relative residual at which CG stops.
+    max_iters : int
+    precondition : bool
+    warm_start : bool
+        Start CG from the pressure of the previous call. Useful when the
+        projector is applied to the acceleration of consecutive time steps.
+
+    Attributes
+    ----------
+    last_iters, total_iters, calls : int
+    worst_residual : float
+        Largest final relative residual among the calls that did not stop on
+        the absolute floor.
+
+    """
+
+    def __init__(
+        self,
+        shape,
+        spacing,
+        domain=None,
+        tol=1e-8,
+        max_iters=4000,
+        *,
+        precondition=True,
+        warm_start=False,
+    ) -> None:
+        self.shape = tuple(shape)
+        self.spacing = tuple(float(d) for d in spacing)
+        interior = np.zeros(self.shape, dtype=bool)
+        interior[1:-1, 1:-1, 1:-1] = True
+        if domain is None:
+            omega, support = interior, interior
+        else:
+            omega = np.asarray(domain, dtype=bool) & interior
+            support = _dilate(omega)
+        self.omega = omega.astype(np.float64)
+        self.support = support.astype(np.float64)
+        self.tol, self.max_iters = float(tol), int(max_iters)
+        self.warm_start = bool(warm_start)
+        self._pressure = None
+        self._symbol_inv = (
+            _projector_symbol_inverse(self.shape, self.spacing) if precondition else None
+        )
+        self.last_iters = self.total_iters = self.calls = 0
+        self.worst_residual = 0.0
+
+    def div(self, f):
+        """``D f`` for ``f`` of shape (nx, ny, nz, 3)."""
+        g = f * self.omega[..., None]
+        out = sum(_central_zero(g[..., a], a, self.spacing[a]) for a in range(3))
+        return out * self.support
+
+    def div_adjoint(self, p):
+        """``D^T p``, shape (nx, ny, nz, 3)."""
+        q = p * self.support
+        out = np.stack([-_central_zero(q, a, self.spacing[a]) for a in range(3)], axis=-1)
+        return out * self.omega[..., None]
+
+    def _precondition(self, r):
+        if self._symbol_inv is None:
+            return r
+        spectrum = np.fft.rfftn(r * self.support) * self._symbol_inv
+        return np.fft.irfftn(spectrum, s=self.shape, axes=(0, 1, 2)) * self.support
+
+    def solve(self, rhs, x0=None, abs_floor=0.0):
+        """Solve ``(D D^T) p = rhs`` by (preconditioned) conjugate gradients.
+
+        Stops at the relative residual ``tol``, or when the residual norm is
+        below ``abs_floor``. The floor is needed when ``rhs`` is the
+        divergence of a field that is already nearly divergence-free, where
+        the right-hand side is at the level of rounding and a relative test
+        cannot be met.
+        """
+
+        def matvec(x):
+            return self.div(self.div_adjoint(x))
+
+        r0 = max(float(np.sum(rhs * rhs)), 1e-300)
+        x = np.zeros_like(rhs) if x0 is None else x0.copy()
+        r = rhs - matvec(x) if x0 is not None else rhs.copy()
+        rs = float(np.sum(r * r))
+        if x0 is not None and rs > r0:  # the warm start is worse than zero
+            x, r, rs = np.zeros_like(rhs), rhs.copy(), r0
+        floor2 = abs_floor**2
+        z = self._precondition(r)
+        p = z.copy()
+        rz = float(np.sum(r * z))
+        it = 0
+        x_best, rs_best = None, rs
+        while it < self.max_iters and np.sqrt(rs / r0) >= self.tol and rs >= floor2:
+            a_p = matvec(p)
+            den = float(np.sum(p * a_p))
+            if (
+                den <= 0.0 or rs > 1e4 * rs_best
+            ):  # breakdown on a right-hand side of rounding errors
+                break
+            alpha = rz / den
+            x += alpha * p
+            r -= alpha * a_p
+            rs = float(np.sum(r * r))
+            if rs > rs_best:
+                if x_best is None:
+                    x_best = x - alpha * p
+            else:
+                x_best, rs_best = None, rs
+            z = self._precondition(r)
+            rz_new = float(np.sum(r * z))
+            p = z + (rz_new / rz) * p
+            rz = rz_new
+            it += 1
+        if x_best is not None:  # the residual rose after its minimum
+            x, rs = x_best, rs_best
+        self.last_iters = it
+        self.total_iters += it
+        self.calls += 1
+        if rs >= floor2:
+            self.worst_residual = max(self.worst_residual, float(np.sqrt(rs / r0)))
+        return x
+
+    def __call__(self, f, *, floor=True) -> np.ndarray:
+        """Return ``P f`` for ``f`` of shape (nx, ny, nz, 3), in double precision.
+
+        ``floor`` adds the absolute stopping level
+        ``max(tol * 1e-6, 10 eps) * |f| / min(spacing)`` (see :meth:`solve`), which only
+        acts when ``f`` is already nearly divergence-free.
+        """
+        f = np.asarray(f, dtype=np.float64) * self.omega[..., None]
+        abs_floor = 0.0
+        if floor:
+            level = max(self.tol * 1e-6, 10 * np.finfo(np.float64).eps)
+            abs_floor = level * float(np.sqrt(np.sum(f * f))) / min(self.spacing)
+        x0 = self._pressure if self.warm_start else None
+        pressure = self.solve(self.div(f), x0=x0, abs_floor=abs_floor)
+        if self.warm_start:
+            self._pressure = pressure
+        return f - self.div_adjoint(pressure)
+
+
+def _projector_symbol_inverse(shape, spacing, xp=np):
+    """Pseudo-inverse of the symbol of ``D D^T`` (central differences) on the periodic box."""
+    lam = 0.0
+    for axis, (n, d) in enumerate(zip(shape, spacing, strict=True)):
+        freq = np.fft.rfftfreq(n) if axis == 2 else np.fft.fftfreq(n)
+        view = [1, 1, 1]
+        view[axis] = -1
+        lam = lam + (np.sin(2.0 * np.pi * freq) ** 2 / d**2).reshape(view)
+    inv = np.where(lam > 1e-9 * lam.max(), 1.0 / np.where(lam > 0, lam, 1.0), 0.0)
+    return xp.asarray(inv, dtype=xp.float64 if xp is np else xp.float32)
+
+
+def _domain_projector_jax(shape, spacing, domain, tol, max_iters, precondition):
+    """JAX version of :class:`DomainProjector`, in single precision.
+
+    Returns ``project(f)`` giving ``P f`` for ``f`` of shape (nx, ny, nz, 3).
+    It is differentiable in reverse mode: the projector is self-adjoint, so
+    the cotangent is projected in the same way. CG stops at the relative
+    residual ``tol`` or at the absolute level
+    ``max(tol * 1e-6, 10 eps) * |f| / min(spacing)``, and returns the iterate of
+    lowest residual.
+    """
+    interior = np.zeros(shape, dtype=bool)
+    interior[1:-1, 1:-1, 1:-1] = True
+    if domain is None:
+        omega_np, support_np = interior, interior
+    else:
+        omega_np = np.asarray(domain, dtype=bool) & interior
+        support_np = _dilate(omega_np)
+    omega = jnp.asarray(omega_np, dtype=jnp.float32)
+    support = jnp.asarray(support_np, dtype=jnp.float32)
+    symbol_inv = _projector_symbol_inverse(shape, spacing, xp=jnp) if precondition else None
+    h_min = min(spacing)
+    level = max(tol * 1e-6, 10 * float(np.finfo(np.float32).eps))
+
+    def div(f):
+        g = f * omega[..., None]
+        return sum(_central_zero(g[..., a], a, spacing[a], xp=jnp) for a in range(3)) * support
+
+    def div_adjoint(p):
+        q = p * support
+        out = jnp.stack([-_central_zero(q, a, spacing[a], xp=jnp) for a in range(3)], axis=-1)
+        return out * omega[..., None]
+
+    def matvec(x):
+        return div(div_adjoint(x))
+
+    def precond(r):
+        if symbol_inv is None:
+            return r
+        return jnp.fft.irfftn(jnp.fft.rfftn(r * support) * symbol_inv, s=shape) * support
+
+    def core(f):
+        f = f * omega[..., None]
+        rhs = div(f)
+        # scaled so that the sums of squares stay in the range of single precision
+        scale = jnp.maximum(jnp.sqrt(jnp.sum(rhs * rhs)), 1e-30)
+        r = rhs / scale
+        floor2 = (level * jnp.sqrt(jnp.sum(f * f)) / h_min / scale) ** 2
+        r0 = jnp.sum(r * r)
+        x = jnp.zeros_like(r)
+        z = precond(r)
+
+        def cond(state):
+            _, _, _, _, rs, it, ok, _, rs_best = state
+            go = ok & (it < max_iters) & (rs > 0) & (rs <= 1e4 * rs_best)
+            return go & (jnp.sqrt(rs / r0) >= tol) & (rs >= floor2)
+
+        def body(state):
+            x, r, p, rz, rs, it, ok, x_best, rs_best = state
+            a_p = matvec(p)
+            den = jnp.sum(p * a_p)
+            good = den > 0
+            alpha = jnp.where(good, rz / jnp.where(good, den, 1.0), 0.0)
+            x = x + alpha * p
+            r = r - alpha * a_p
+            rs = jnp.sum(r * r)
+            better = rs <= rs_best
+            x_best = jnp.where(better, x, x_best)
+            rs_best = jnp.where(better, rs, rs_best)
+            z = precond(r)
+            rz_new = jnp.sum(r * z)
+            p = z + (rz_new / jnp.where(rz != 0, rz, 1.0)) * p
+            return x, r, p, rz_new, rs, it + 1, good, x_best, rs_best
+
+        state = (x, r, z, jnp.sum(r * z), r0, jnp.asarray(0), jnp.asarray(True), x, r0)
+        *_, pressure, _ = lax.while_loop(cond, body, state)
+        return f - div_adjoint(pressure * scale)
+
+    @jax.custom_vjp
+    def project(f):
+        return core(f)
+
+    def project_fwd(f):
+        return core(f), None
+
+    def project_bwd(_, cotangent):
+        return (core(cotangent),)
+
+    project.defvjp(project_fwd, project_bwd)
+    return project
+
+
+def _incompressible_options(opts, domain):
+    mode = opts.get("incompressible", "force")
+    if mode not in {"force", "acc"}:
+        msg = "opts['incompressible'] must be 'force' or 'acc'."
+        raise ValueError(msg)
+    force_projection = opts.get("force_projection")
+    if force_projection is None:
+        force_projection = "box" if domain is None else "domain"
+    if force_projection not in {"box", "domain"}:
+        msg = "opts['force_projection'] must be 'box' or 'domain'."
+        raise ValueError(msg)
+    if force_projection == "domain" and domain is None:
+        msg = "opts['force_projection'] = 'domain' needs opts['domain']."
+        raise ValueError(msg)
+    if mode == "acc" and domain is not None and force_projection == "box":
+        msg = "opts['incompressible'] = 'acc' with a domain needs force_projection 'domain'."
+        raise ValueError(msg)
+    return mode, force_projection
+
+
 def _mu_form_options(opts, domain=None):
     mu_form = opts.get("mu_form")
     if mu_form is None:
@@ -1758,7 +2174,8 @@ def _domain_spec(opts, shape, spacing):
         for index in (0, -1):
             edge[axis] = index
             omega[tuple(edge)] = False
-    normals = domain_boundary(omega, spacing)[1] if bc == "slip" else None
+    remove_normal = bc == "slip" and bool(opts.get("slip_normal_removal", True))
+    normals = domain_boundary(omega, spacing)[1] if remove_normal else None
     return {"omega": omega, "bc": bc, "normals": normals}
 
 
