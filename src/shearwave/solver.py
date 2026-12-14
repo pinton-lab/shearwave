@@ -12,6 +12,7 @@ Supports both NumPy (CPU) and JAX (GPU/TPU) backends.
 # ruff: noqa: ANN001, ANN201, ANN202, FBT002, FBT003, SIM108
 
 import os
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -85,6 +86,11 @@ def shear_fdtd(  # noqa: PLR0912
           - absorbing (None) - opt-in absorbing layer on the box faces, see
             :func:`absorbing_layer`. None (default) leaves the scheme
             unchanged.
+          - stability_check ("raise") - what to do when the time step exceeds
+            the stability limit of the explicit Kelvin-Voigt update, see
+            :func:`kelvin_voigt_stability`. "raise" raises a ValueError,
+            "warn" issues a RuntimeWarning and "off" skips the check. A
+            stable run is not changed by the check.
           - verbose (False)
           - progress_every (max(1, n_steps//10))
     callback : callable(it, u_center), optional
@@ -188,6 +194,16 @@ def shear_fdtd(  # noqa: PLR0912
     else:
         eta_over_rho = None
         has_viscosity = False
+
+    _check_stability(
+        opts.get("stability_check", "raise"),
+        mu_over_rho,
+        eta_over_rho,
+        (dX, dY, dZ),
+        dT,
+        vel_damp,
+        exact_box=not stretched,
+    )
 
     # Cell-centered displacement history (central difference scheme)
     u_prev = np.zeros((nx, ny, nz, 3), dtype=np.float32)
@@ -469,6 +485,11 @@ def shear_fdtd_jax(  # noqa: PLR0912
     the damping scales with the mean shear speed, so it depends on ``mu`` and
     ``rho``. Pass ``sigma_max`` or ``c_ref`` to remove that dependence.
 
+    ``opts["stability_check"]`` (``"raise"``, ``"warn"`` or ``"off"``) acts
+    as in :func:`shear_fdtd`. The check is skipped when the material fields,
+    ``dT`` or ``vel_damp`` are JAX tracers, because their values are not
+    known then.
+
     ``opts["checkpoint_every"]`` (a positive int) bounds the memory of
     reverse-mode differentiation. The time loop is divided into segments of
     that many steps, only the state at the start of each segment is stored,
@@ -595,6 +616,18 @@ def shear_fdtd_jax(  # noqa: PLR0912
 
         def laplacian(field):
             return laplacian_center_jax(field, dX, dY, dZ)
+
+    traced = (mu_over_rho, eta_over_rho, dT, vel_damp)
+    if not any(_is_tracer(x) for x in traced):
+        _check_stability(
+            opts.get("stability_check", "raise"),
+            np.asarray(mu_over_rho),
+            None if eta_over_rho is None else np.asarray(eta_over_rho),
+            (dX, dY, dZ),
+            float(dT),
+            vel_damp,
+            exact_box=not (absorbing is not None and absorbing["stretch"] > 1.0),
+        )
 
     u_prev = jnp.zeros((nx, ny, nz, 3), dtype=jnp.float32)
     u_curr = jnp.zeros_like(u_prev)
@@ -1528,6 +1561,130 @@ def _split_range(start, stop, n_parts):
 _ABSORBING_FACES = ("x-", "x+", "y-", "y+", "z-", "z+")
 _ABSORBING_PROFILES = {"linear": 1.0, "quadratic": 2.0, "cubic": 3.0}
 _ABSORBING_KEYS = {"thickness", "faces", "profile", "stretch", "reflection", "sigma_max", "c_ref"}
+
+
+def _laplacian_lambda_max(shape, spacing):
+    """Largest eigenvalue of minus the 7-point Laplacian.
+
+    With ``shape`` the value is exact for a box with clamped walls, where the
+    interior has ``n - 2`` points per axis. Without it the bound
+    ``4 (1/dx^2 + 1/dy^2 + 1/dz^2)`` is returned, which holds for any shape and
+    for the stretched grid of the absorbing layer, whose cells are not smaller
+    than the regular ones.
+    """
+    lam = 0.0
+    for axis, d in enumerate(spacing):
+        top = 1.0
+        if shape is not None:
+            n = int(shape[axis])
+            if n < 3:
+                continue
+            top = np.sin(0.5 * np.pi * (n - 2) / (n - 1)) ** 2
+        lam += 4.0 * top / float(d) ** 2
+    return float(lam)
+
+
+def kelvin_voigt_stability(rho, mu, eta, dX, dY, dZ, dT, vel_damp=0.0, shape=None):
+    """Stability of the explicit Kelvin-Voigt update of the two solvers.
+
+    For a mode of the discrete Laplacian with eigenvalue ``-lam`` the update is
+
+        u_next = u + k [(1 - B) (u - u_prev) - A u],    k = 1 - vel_damp,
+
+    with ``A = (mu/rho) dT^2 lam`` and ``B = (eta/rho) dT lam``. Both roots of
+    its characteristic polynomial stay inside the unit circle when
+
+        A + 2 B <= 2 + 2 / k    and    k |1 - B| <= 1.
+
+    Without velocity damping the first condition is ``A + 2 B <= 4`` (for
+    ``eta = 0`` this is the usual limit ``c dT sqrt(1/dx^2 + 1/dy^2 + 1/dz^2)
+    <= 1``) and it implies the second one. The conditions are evaluated at the
+    largest eigenvalue, where they are tightest.
+
+    For fields the largest value of ``A + 2 B`` over the voxels is used. This
+    is exact when ``mu/rho`` and ``eta/rho`` are uniform and is an estimate
+    otherwise.
+
+    Parameters
+    ----------
+    rho, mu, eta : float or np.ndarray
+        Density, shear modulus and viscosity. ``eta`` may be None.
+    dX, dY, dZ, dT : float
+        Grid spacing and time step.
+    vel_damp : float
+        The ``vel_damp`` option of the solvers.
+    shape : tuple of int, optional
+        Grid shape. When given (or when a field is passed) the largest
+        eigenvalue of the clamped box is used, otherwise its upper bound.
+
+    Returns
+    -------
+    dict
+        ``A`` and ``B`` (largest values), ``sum`` (largest ``A + 2 B``),
+        ``limit`` (``2 + 2 / k``), ``lambda_max`` and ``stable``.
+
+    """
+    rho = np.asarray(rho, dtype=np.float64)
+    mu_over_rho = np.asarray(mu, dtype=np.float64) / rho
+    eta_over_rho = None if eta is None else np.asarray(eta, dtype=np.float64) / rho
+    if shape is None:
+        shapes = [np.shape(f) for f in (mu_over_rho, eta_over_rho) if np.ndim(f) == 3]
+        shape = shapes[0] if shapes else None
+    lam = _laplacian_lambda_max(shape, (dX, dY, dZ))
+    return _stability_numbers(mu_over_rho, eta_over_rho, lam, float(dT), float(vel_damp))
+
+
+def _stability_numbers(mu_over_rho, eta_over_rho, lam, dT, vel_damp):
+    a = np.asarray(mu_over_rho, dtype=np.float64) * (dT * dT * lam)
+    if eta_over_rho is None:
+        b = np.zeros(())
+    else:
+        b = np.asarray(eta_over_rho, dtype=np.float64) * (dT * lam)
+    a_max, b_max, total = float(np.max(a)), float(np.max(b)), float(np.max(a + 2.0 * b))
+    keep = 1.0 - vel_damp
+    if keep <= 0.0:
+        # u_next = u when vel_damp = 1: nothing moves and nothing can grow
+        limit, stable = float("inf"), True
+    else:
+        limit = 2.0 + 2.0 / keep
+        stable = total <= limit and keep * abs(1.0 - b_max) <= 1.0
+    return {
+        "A": a_max,
+        "B": b_max,
+        "sum": total,
+        "limit": limit,
+        "lambda_max": lam,
+        "stable": bool(stable),
+    }
+
+
+def _check_stability(mode, mu_over_rho, eta_over_rho, spacing, dT, vel_damp, exact_box=True):
+    """Apply ``opts["stability_check"]`` to the fields of one run."""
+    if mode not in {"raise", "warn", "off"}:
+        msg = "opts['stability_check'] must be 'raise', 'warn' or 'off'."
+        raise ValueError(msg)
+    if mode == "off":
+        return
+    interior = (slice(1, -1),) * 3  # the wall voxels are clamped
+    shape = mu_over_rho.shape
+    lam = _laplacian_lambda_max(shape if exact_box else None, spacing)
+    eta_i = None if eta_over_rho is None else eta_over_rho[interior]
+    if mu_over_rho[interior].size == 0:
+        return
+    res = _stability_numbers(mu_over_rho[interior], eta_i, lam, dT, float(vel_damp))
+    if res["stable"]:
+        return
+    dx, dy, dz = spacing
+    msg = (
+        "The explicit Kelvin-Voigt step is unstable for this time step: "
+        f"A + 2B = {res['sum']:.4g} exceeds the limit {res['limit']:.4g} "
+        f"(A = (mu/rho) dT^2 lam = {res['A']:.4g}, B = (eta/rho) dT lam = {res['B']:.4g}, "
+        f"dT = {dT:g}, spacing = ({dx:g}, {dy:g}, {dz:g})). Reduce dT, or pass "
+        "opts['stability_check'] = 'warn' or 'off' to run anyway."
+    )
+    if mode == "raise":
+        raise ValueError(msg)
+    warnings.warn(msg, RuntimeWarning, stacklevel=3)
 
 
 def _absorbing_spec(spec, shape):  # noqa: PLR0912
