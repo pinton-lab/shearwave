@@ -78,6 +78,14 @@ grad_mu = jax.grad(loss)(mu)  # same shape as mu
   truncation error, so use a tight `poisson_tol` and enough
   `poisson_max_iters` when the force gradient matters.
 
+## Stability check (NumPy and JAX solvers)
+
+Both solvers stop with an error when the time step exceeds the stability limit
+of the explicit update, `A + 2B <= 2 + 2/(1 - vel_damp)` with
+`A = (mu/rho) dT^2 lam` and `B = (eta/rho) dT lam`. `opts["stability_check"]`
+can be set to `"warn"` or `"off"`, and `kelvin_voigt_stability` returns the
+numbers. See `validation/STABILITY_CHECK.md`.
+
 ## Absorbing layer (NumPy and JAX solvers)
 
 The box walls are clamped. `opts["absorbing"]` adds a layer next to the walls
