@@ -67,6 +67,11 @@ def shear_fdtd(  # noqa: PLR0912
             Helmholtz projection is pre-computed once before the time loop,
             then scaled by env_t[it] each step. This is exact for separable
             forces f(x,t) = b0(x)*g(t) and avoids per-step CG solves.
+            A 2D array of shape (K, n_steps) selects a sequence of K
+            patterns, f(x,t) = sum_k b_k(x)*g_k(t). The body-force
+            components then have shape (K, nx, ny, nz), each pattern is
+            projected once, and patterns whose envelope is zero at a step
+            are skipped at that step.
           - poisson_tol (1e-5)
           - poisson_max_iters (200)
           - reproject_every (0) - if > 0, re-apply the Helmholtz projection to
@@ -118,9 +123,18 @@ def shear_fdtd(  # noqa: PLR0912
     progress_every = opts.get("progress_every", max(1, n_steps // 10))
 
     # Shapes and basic fields
-    nx, ny, nz = ref.shape[:3]
     env_t = opts.get("env_t")
-    if env_t is not None:
+    sequenced = env_t is not None and np.ndim(env_t) == 2
+    nx, ny, nz = ref.shape[1:4] if sequenced else ref.shape[:3]
+    if sequenced:
+        env_seq = np.asarray(env_t, dtype=np.float32)
+        n_pat = env_seq.shape[0]
+        if env_seq.shape[1] != n_steps:
+            msg = f"env_t has {env_seq.shape[1]} steps per pattern, expected n_steps ({n_steps})."
+            raise ValueError(msg)
+        patterns = [_prepare_pattern_stack(b, n_pat, nx, ny, nz) for b in (bx, by, bz)]
+        use_precomputed_projection = True
+    elif env_t is not None:
         env_t = np.asarray(env_t, dtype=np.float32).ravel()
         if env_t.shape[0] != n_steps:
             msg = f"env_t length ({env_t.shape[0]}) must equal n_steps ({n_steps})."
@@ -232,7 +246,7 @@ def shear_fdtd(  # noqa: PLR0912
         )
 
     # Pre-compute Helmholtz projection once for separable forces
-    if use_precomputed_projection:
+    if use_precomputed_projection and not sequenced:
         if verbose:
             print("Pre-computing Helmholtz projection (separable force)...")
         fx0, fy0, fz0 = project_force(bx_3d, by_3d, bz_3d)
@@ -250,7 +264,16 @@ def shear_fdtd(  # noqa: PLR0912
     mu_over_rho_i = mu_over_rho[c][..., None]
     inv_rho_i = inv_rho[c][..., None]
     eta_over_rho_i = eta_over_rho[c][..., None] if has_viscosity else None
-    if use_precomputed_projection:
+    if sequenced:
+        if verbose:
+            print(f"Pre-computing Helmholtz projection of {n_pat} force patterns...")
+        f0_seq = np.empty((n_pat, nx - 2, ny - 2, nz - 2, 3), dtype=np.float32)
+        for k in range(n_pat):
+            projected = project_force(patterns[0][k], patterns[1][k], patterns[2][k])
+            for comp in range(3):
+                f0_seq[k, ..., comp] = projected[comp][c]
+        del patterns, projected
+    elif use_precomputed_projection:
         f0 = np.stack((fx0[c], fy0[c], fz0[c]), axis=-1)
 
     slab_shape = (slab, ny - 2, nz - 2, 3)
@@ -302,7 +325,7 @@ def shear_fdtd(  # noqa: PLR0912
         np.multiply(work, czm, out=work)
         np.subtract(lap, work, out=lap)
 
-    def update_planes(task):
+    def update_planes(task):  # noqa: PLR0912
         """Advance the interior planes ``lo .. hi-1`` by one step into ``u_next``."""
         (lo, hi), bufs = task
         for i0 in range(lo, hi, slab):
@@ -317,6 +340,17 @@ def shear_fdtd(  # noqa: PLR0912
                 accel[..., 0] = step_force[0][i0:i1, 1:-1, 1:-1]
                 accel[..., 1] = step_force[1][i0:i1, 1:-1, 1:-1]
                 accel[..., 2] = step_force[2][i0:i1, 1:-1, 1:-1]
+            elif sequenced:
+                # sum over the patterns whose envelope is not zero at this step
+                active = step_force[0]
+                if active:
+                    k, env_k = active[0]
+                    np.multiply(f0_seq[k, i0 - 1 : i1 - 1], env_k, out=accel)
+                    for k, env_k in active[1:]:
+                        np.multiply(f0_seq[k, i0 - 1 : i1 - 1], env_k, out=work)
+                        np.add(accel, work, out=accel)
+                else:
+                    accel.fill(0.0)
             else:
                 np.multiply(f0[i0 - 1 : i1 - 1], step_force[0], out=accel)
             np.multiply(accel, inv_rho_i[i0 - 1 : i1 - 1], out=accel)
@@ -367,7 +401,9 @@ def shear_fdtd(  # noqa: PLR0912
     step_force = [None, None, None]
 
     for it in range(n_steps):
-        if use_precomputed_projection:
+        if sequenced:
+            step_force[0] = [(k, env_seq[k, it]) for k in np.flatnonzero(env_seq[:, it])]
+        elif use_precomputed_projection:
             step_force[0] = env_t[it]
         else:
             step_force[:] = project_force(bx[..., it], by[..., it], bz[..., it])
@@ -411,7 +447,7 @@ def shear_fdtd(  # noqa: PLR0912
     return u_center, v_center
 
 
-def shear_fdtd_jax(  # noqa: PLR0912
+def shear_fdtd_jax(  # noqa: PLR0911, PLR0912
     bx,
     by,
     bz,
@@ -428,6 +464,7 @@ def shear_fdtd_jax(  # noqa: PLR0912
     return_traces=False,
     return_device=False,
     snapshot_stride=None,
+    frames=None,
 ):
     """3D collocated cell-centered shear FDTD solver using JAX.
 
@@ -445,6 +482,21 @@ def shear_fdtd_jax(  # noqa: PLR0912
     memory cost is ``nx * ny * nz * 3 * 4`` bytes (~17.7 MB at 145x101x101);
     callers control the time resolution via ``snapshot_stride``. Not supported
     together with ``return_traces=True`` in v1.
+
+    Sequenced forces: when ``opts["env_t"]`` is a 2-D array of shape
+    ``(K, n_steps)`` the force is ``f(x, t) = sum_k b_k(x) g_k(t)``. The
+    body-force components then have shape ``(K, nx, ny, nz)`` and each pattern
+    is projected once. When the envelopes are not traced, each step only
+    evaluates the patterns that can be non-zero together, so the cost per step
+    depends on the largest number of simultaneously active patterns and not
+    on ``K``.
+
+    ``frames`` (a list of distinct step counts in ``1 .. n_steps``) returns an
+    additional array of shape ``(len(frames), nx, ny, nz, 3)`` holding the
+    displacement after each of these step counts, in increasing order. It is
+    not supported together with ``snapshot_stride`` or ``return_traces``. With
+    ``opts["checkpoint_every"]`` the intervals between frames are the
+    checkpointed segments.
 
     Differentiation
     ---------------
@@ -499,6 +551,14 @@ def shear_fdtd_jax(  # noqa: PLR0912
         if return_traces:
             msg = "return_traces and snapshot_stride are not both supported in v1."
             raise ValueError(msg)
+    if frames is not None:
+        if snapshot_stride is not None or return_traces:
+            msg = "frames is not supported together with snapshot_stride or return_traces."
+            raise ValueError(msg)
+        frames = sorted(int(f) for f in frames)
+        if not frames or len(set(frames)) != len(frames) or frames[0] < 1 or frames[-1] > n_steps:
+            msg = f"frames must be distinct step counts in 1 .. n_steps ({n_steps})."
+            raise ValueError(msg)
 
     opts = opts or {}
     if opts.get("reproject_every"):
@@ -524,9 +584,34 @@ def shear_fdtd_jax(  # noqa: PLR0912
             msg = "checkpoint_every must be a positive integer."
             raise ValueError(msg)
 
-    nx, ny, nz = ref.shape[:3]
     env_t = opts.get("env_t")
-    if env_t is not None:
+    sequenced = env_t is not None and np.ndim(env_t) == 2
+    nx, ny, nz = ref.shape[1:4] if sequenced else ref.shape[:3]
+    if sequenced:
+        env_seq = jnp.asarray(env_t, dtype=jnp.float32)
+        n_pat = env_seq.shape[0]
+        if env_seq.shape[1] != n_steps:
+            msg = f"env_t has {env_seq.shape[1]} steps per pattern, expected n_steps ({n_steps})."
+            raise ValueError(msg)
+        if projection is None:
+            traced_force = any(_is_tracer(b) for b in (bx, by, bz))
+            projection = "jax" if traced_force else "numpy"
+        xp = np if projection == "numpy" else jnp
+        patterns = []
+        for b in (bx, by, bz):
+            if b is None:
+                patterns.append(xp.zeros((n_pat, nx, ny, nz), dtype=xp.float32))
+                continue
+            stack = xp.asarray(b, dtype=xp.float32)
+            if stack.shape != (n_pat, nx, ny, nz):
+                msg = (
+                    f"With a 2D env_t each body-force component must have shape "
+                    f"(K, nx, ny, nz) = {(n_pat, nx, ny, nz)}, got {stack.shape}."
+                )
+                raise ValueError(msg)
+            patterns.append(stack)
+        use_precomputed_projection = True
+    elif env_t is not None:
         env_t_jax = jnp.asarray(env_t, dtype=jnp.float32).ravel()
         if env_t_jax.shape[0] != n_steps:
             msg = f"env_t length ({env_t_jax.shape[0]}) must equal n_steps ({n_steps})."
@@ -618,7 +703,42 @@ def shear_fdtd_jax(  # noqa: PLR0912
         u_prev = (u_curr - dT * initial_v) * mask_center_4
 
     # Pre-compute or transpose body forces for scan
-    if use_precomputed_projection:
+    if sequenced:
+        projected = []
+        for k in range(n_pat):
+            pk = [comp[k] for comp in patterns]
+            if projection == "numpy":
+                out_k = project_vector_field(*pk, dX, dY, dZ, poisson_tol, poisson_max_iters)
+            elif projection == "jax":
+                out_k = project_vector_field_jax(*pk, dX, dY, dZ, poisson_tol, poisson_max_iters)
+            else:
+                out_k = [comp * mask_center for comp in pk]
+            projected.append([jnp.asarray(comp) for comp in out_k])
+        fx0, fy0, fz0 = (jnp.stack([pk[i] for pk in projected]) for i in range(3))
+        del patterns, projected
+        # Per-step inputs of the scan.  With known envelopes only the patterns
+        # that are non-zero at a step are evaluated, through a table of their
+        # indices and amplitudes.  Traced envelopes need all the patterns,
+        # because the derivative with respect to a zero amplitude is not zero.
+        seq_inputs = jnp.transpose(env_seq)
+        if not _is_tracer(env_seq):
+            env_np = np.asarray(env_seq)
+            n_active = int(np.count_nonzero(env_np, axis=0).max()) if n_steps else 0
+            if 0 < n_active < n_pat:
+                order = np.argsort(env_np == 0, axis=0, kind="stable")[:n_active]
+                amplitude = np.take_along_axis(env_np, order, axis=0)
+                seq_inputs = (
+                    jnp.asarray(order.T, dtype=jnp.int32),
+                    jnp.asarray(amplitude.T, dtype=jnp.float32),
+                )
+
+        def _seq_force(inp):
+            if isinstance(inp, tuple):
+                index, amp = inp
+                return tuple(jnp.tensordot(amp, f[index], axes=1) for f in (fx0, fy0, fz0))
+            return tuple(jnp.tensordot(inp, f, axes=1) for f in (fx0, fy0, fz0))
+
+    elif use_precomputed_projection:
         if projection == "numpy":
             fx0_np, fy0_np, fz0_np = project_vector_field(
                 bx_3d,
@@ -723,6 +843,8 @@ def shear_fdtd_jax(  # noqa: PLR0912
 
     def _force_at(idx):
         """Return (fx, fy, fz) at step ``idx``, projected and ready for _fdtd_core."""
+        if sequenced:
+            return _seq_force(jax.tree_util.tree_map(lambda a: a[idx], seq_inputs))
         if use_precomputed_projection:
             scale = env_t_jax[idx]
             return fx0 * scale, fy0 * scale, fz0 * scale
@@ -778,7 +900,16 @@ def shear_fdtd_jax(  # noqa: PLR0912
             return u_center, v_center, snapshots
         return np.asarray(u_center), np.asarray(v_center), np.asarray(snapshots)
 
-    if use_precomputed_projection:
+    if sequenced:
+
+        def step(carry, inp):
+            u_prev_s, u_curr_s = carry
+            fx, fy, fz = _seq_force(inp)
+            u_next, traces_t = _fdtd_core(u_prev_s, u_curr_s, fx, fy, fz)
+            return (u_curr_s, u_next), traces_t
+
+        scan_inputs = seq_inputs
+    elif use_precomputed_projection:
 
         def step(carry, env_val):
             u_prev_s, u_curr_s = carry
@@ -797,6 +928,55 @@ def shear_fdtd_jax(  # noqa: PLR0912
             return (u_curr_s, u_next), traces_t
 
         scan_inputs = (bx_t, by_t, bz_t)
+
+    if frames is not None:
+        # One scan per interval between frames.  Consecutive intervals of the
+        # same length share one nested scan, so evenly spaced frames compile
+        # a single loop.
+        lengths = np.diff([0, *frames])
+        runs = []
+        for length in lengths:
+            if runs and runs[-1][0] == length:
+                runs[-1][1] += 1
+            else:
+                runs.append([int(length), 1])
+
+        def run_interval(carry, inputs_seg):
+            carry, _ = lax.scan(step, carry, inputs_seg)
+            return carry
+
+        if checkpoint_every is not None:
+            run_interval = jax.checkpoint(run_interval)
+
+        def frame_step(carry, inputs_seg):
+            carry = run_interval(carry, inputs_seg)
+            return carry, carry[1]
+
+        def run_frames(u_prev0, u_curr0):
+            carry, pos, out = (u_prev0, u_curr0), 0, []
+            for length, count in runs:
+                stop = pos + length * count
+                block = jax.tree_util.tree_map(
+                    lambda a, pos=pos, stop=stop, length=length, count=count: a[pos:stop].reshape(
+                        (count, length, *a.shape[1:])
+                    ),
+                    scan_inputs,
+                )
+                carry, frames_run = lax.scan(frame_step, carry, block)
+                out.append(frames_run)
+                pos = stop
+            if pos < n_steps:
+                rest = jax.tree_util.tree_map(lambda a, pos=pos: a[pos:], scan_inputs)
+                carry = run_interval(carry, rest)
+            return carry[0], carry[1], jnp.concatenate(out, axis=0)
+
+        if use_jit:
+            run_frames = jit(run_frames)
+        u_prev_f, u_curr_f, frames_out = run_frames(u_prev, u_curr)
+        v_center = (u_curr_f - u_prev_f) / dT
+        if return_device or _is_tracer(u_curr_f):
+            return u_curr_f, v_center, frames_out
+        return np.asarray(u_curr_f), np.asarray(v_center), np.asarray(frames_out)
 
     if checkpoint_every is None or checkpoint_every >= n_steps:
 
@@ -1781,6 +1961,20 @@ def _prepare_body_component(comp, nx, ny, nz, n_steps):
         comp = np.repeat(comp[..., np.newaxis], n_steps, axis=3)
     if comp.ndim != 4 or comp.shape != (nx, ny, nz, n_steps):
         msg = "Body-force component has incompatible shape."
+        raise ValueError(msg)
+    return comp
+
+
+def _prepare_pattern_stack(comp, n_pat, nx, ny, nz):
+    """One component of a sequence of force patterns, shape (n_pat, nx, ny, nz)."""
+    if comp is None:
+        return np.zeros((n_pat, nx, ny, nz), dtype=np.float32)
+    comp = np.asarray(comp, dtype=np.float32)
+    if comp.shape != (n_pat, nx, ny, nz):
+        msg = (
+            f"With a 2D env_t each body-force component must have shape "
+            f"(K, nx, ny, nz) = {(n_pat, nx, ny, nz)}, got {comp.shape}."
+        )
         raise ValueError(msg)
     return comp
 

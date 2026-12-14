@@ -78,6 +78,14 @@ grad_mu = jax.grad(loss)(mu)  # same shape as mu
   truncation error, so use a tight `poisson_tol` and enough
   `poisson_max_iters` when the force gradient matters.
 
+## Sequenced forces (NumPy and JAX solvers)
+
+A 2D `opts["env_t"]` of shape `(K, n_steps)` applies K force patterns of shape
+`(K, nx, ny, nz)`, each with its own envelope, `f(x, t) = sum_k b_k(x) g_k(t)`.
+Each pattern is projected once. The JAX solver also returns the displacement
+at a list of step counts with `frames=[...]`. See
+`validation/SEQUENCED_FORCES.md`.
+
 ## Absorbing layer (NumPy and JAX solvers)
 
 The box walls are clamped. `opts["absorbing"]` adds a layer next to the walls
