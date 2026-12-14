@@ -119,6 +119,13 @@ metrics. See `validation/FLUID_REGIONS.md`.
 True)`. `opts["projection_precision"]` sets the precision of the force
 projection separately. See `validation/PRECISION.md`.
 
+## GPU timing
+
+On an RTX A6000 the JAX solver takes 3.2 ms per step at 200^3 cells with
+viscosity (6.1 ms with the conservative form). On a GPU set
+`opts["projection"] = "jax"`: the default NumPy projection takes longer than
+the stepping. See `validation/GPU_TIMING.md`.
+
 ## Absorbing layer (NumPy and JAX solvers)
 
 The box walls are clamped. `opts["absorbing"]` adds a layer next to the walls
