@@ -129,6 +129,14 @@ def shear_fdtd(  # noqa: PLR0912
             :class:`DomainProjector`.
           - projection_stats (None) - a dict that receives the number of
             calls, the iterations and the largest final residual.
+          - precision ("single") - "single" or "double": the precision of
+            the displacement, of the material fields and of the time
+            stepping. The returned arrays have that precision.
+          - projection_precision - "single" or "double": the precision of
+            the divergence and of the gradient in the box projection of
+            the force. Defaults to the value of precision. The Poisson
+            solve and :class:`DomainProjector` are in double precision in
+            all cases.
           - verbose (False)
           - progress_every (max(1, n_steps//10))
     callback : callable(it, u_center), optional
@@ -151,6 +159,7 @@ def shear_fdtd(  # noqa: PLR0912
     opts = opts or {}
     dX, dY, dZ, dT = float(dX), float(dY), float(dZ), float(dT)  # noqa: N806
     vel_damp = float(opts.get("vel_damp", 0.0))
+    ftype, ptype = _precision_options(opts)
     poisson_tol = opts.get("poisson_tol", 1e-5)
     poisson_max_iters = opts.get("poisson_max_iters", 200)
     n_threads = _resolve_threads(opts.get("n_threads"))
@@ -165,24 +174,24 @@ def shear_fdtd(  # noqa: PLR0912
     nx, ny, nz = ref.shape[:3]
     env_t = opts.get("env_t")
     if env_t is not None:
-        env_t = np.asarray(env_t, dtype=np.float32).ravel()
+        env_t = np.asarray(env_t, dtype=ftype).ravel()
         if env_t.shape[0] != n_steps:
             msg = f"env_t length ({env_t.shape[0]}) must equal n_steps ({n_steps})."
             raise ValueError(msg)
         # Separable mode: body forces are 3D spatial patterns
-        _z3d = np.zeros((nx, ny, nz), dtype=np.float32)
-        bx_3d = _z3d if bx is None else np.asarray(bx, dtype=np.float32)
-        by_3d = _z3d if by is None else np.asarray(by, dtype=np.float32)
-        bz_3d = _z3d if bz is None else np.asarray(bz, dtype=np.float32)
+        _z3d = np.zeros((nx, ny, nz), dtype=ftype)
+        bx_3d = _z3d if bx is None else np.asarray(bx, dtype=ftype)
+        by_3d = _z3d if by is None else np.asarray(by, dtype=ftype)
+        bz_3d = _z3d if bz is None else np.asarray(bz, dtype=ftype)
         use_precomputed_projection = True
     else:
-        bx = _prepare_body_component(bx, nx, ny, nz, n_steps)
-        by = _prepare_body_component(by, nx, ny, nz, n_steps)
-        bz = _prepare_body_component(bz, nx, ny, nz, n_steps)
+        bx = _prepare_body_component(bx, nx, ny, nz, n_steps, ftype)
+        by = _prepare_body_component(by, nx, ny, nz, n_steps, ftype)
+        bz = _prepare_body_component(bz, nx, ny, nz, n_steps, ftype)
         use_precomputed_projection = False
 
-    rho_field = _prepare_material_field(rho, nx, ny, nz)
-    mu_field = _prepare_material_field(mu, nx, ny, nz)
+    rho_field = _prepare_material_field(rho, nx, ny, nz, ftype)
+    mu_field = _prepare_material_field(mu, nx, ny, nz, ftype)
     mu_over_rho = mu_field / rho_field
     inv_rho = 1.0 / rho_field
 
@@ -194,8 +203,8 @@ def shear_fdtd(  # noqa: PLR0912
         layout = _absorbing_layout(absorbing, (dX, dY, dZ))
         sig_x, sig_y, sig_z = _absorbing_sigma(absorbing, layout, c_ref)
         # per-step factors applied to (u_next - u_curr); vel_damp is folded in
-        keep_x = (np.exp(-sig_x * dT) * (1.0 - vel_damp)).astype(np.float32)
-        keep_yz = np.exp(-(sig_y[:, None] + sig_z[None, :]) * dT).astype(np.float32)
+        keep_x = (np.exp(-sig_x * dT) * (1.0 - vel_damp)).astype(ftype)
+        keep_yz = np.exp(-(sig_y[:, None] + sig_z[None, :]) * dT).astype(ftype)
         # The y-z factors are stored per plane with the component axis
         # expanded, so that NumPy's inner loop runs over a whole plane.
         plane = (ny - 2, nz - 2, 3)
@@ -206,7 +215,7 @@ def shear_fdtd(  # noqa: PLR0912
         if reproject_every:
             msg = "reproject_every is not supported with a stretched absorbing layer (stretch > 1)."
             raise ValueError(msg)
-        (cxp, cxm), (cyp, cym), (czp, czm) = _stretched_laplacian_coefficients(layout[1])
+        (cxp, cxm), (cyp, cym), (czp, czm) = _stretched_laplacian_coefficients(layout[1], ftype)
         cxp, cxm = cxp[:, None, None, None], cxm[:, None, None, None]
         cyp, cym = (
             np.ascontiguousarray(np.broadcast_to(a[:, None, None], plane)) for a in (cyp, cym)
@@ -219,13 +228,13 @@ def shear_fdtd(  # noqa: PLR0912
     if np.isscalar(eta_field):
         eta_scalar = float(eta_field)
         if eta_scalar != 0.0:
-            eta_field = _prepare_material_field(eta_scalar, nx, ny, nz)
+            eta_field = _prepare_material_field(eta_scalar, nx, ny, nz, ftype)
         else:
             eta_field = None
     elif eta_field is None:
         pass
     else:
-        eta_field = _prepare_material_field(eta_field, nx, ny, nz)
+        eta_field = _prepare_material_field(eta_field, nx, ny, nz, ftype)
     if eta_field is not None:
         eta_over_rho = eta_field / rho_field
         has_viscosity = True
@@ -271,15 +280,17 @@ def shear_fdtd(  # noqa: PLR0912
 
     if domain is not None:
         interior_3 = (slice(1, -1),) * 3
-        omega_i = domain["omega"][interior_3][..., None].astype(np.float32)
-        normals_i = None if domain["normals"] is None else domain["normals"][interior_3]
+        omega_i = domain["omega"][interior_3][..., None].astype(ftype)
+        normals_i = None
+        if domain["normals"] is not None:
+            normals_i = domain["normals"][interior_3].astype(ftype)
 
     # Cell-centered displacement history (central difference scheme)
-    u_prev = np.zeros((nx, ny, nz, 3), dtype=np.float32)
+    u_prev = np.zeros((nx, ny, nz, 3), dtype=ftype)
     u_curr = np.zeros_like(u_prev)
     u_next = np.zeros_like(u_prev)
 
-    mask_center = np.zeros((nx, ny, nz), dtype=np.float32)
+    mask_center = np.zeros((nx, ny, nz), dtype=ftype)
     mask_center[1:-1, 1:-1, 1:-1] = 1.0
 
     dt2 = dT * dT
@@ -287,13 +298,13 @@ def shear_fdtd(  # noqa: PLR0912
     initial_u = opts.get("initial_u")
     initial_v = opts.get("initial_v")
     if initial_u is not None:
-        initial_u = np.asarray(initial_u, dtype=np.float32)
+        initial_u = np.asarray(initial_u, dtype=ftype)
         if initial_u.shape != u_curr.shape:
             msg = "initial_u must match shape (nx,ny,nz,3)"
             raise ValueError(msg)
         u_curr = initial_u * mask_center[Ellipsis, None]
     if initial_v is not None:
-        initial_v = np.asarray(initial_v, dtype=np.float32)
+        initial_v = np.asarray(initial_v, dtype=ftype)
         if initial_v.shape != u_curr.shape:
             msg = "initial_v must match shape (nx,ny,nz,3)"
             raise ValueError(msg)
@@ -313,12 +324,12 @@ def shear_fdtd(  # noqa: PLR0912
     def project_force(fx, fy, fz):
         if force_projector is not None:
             out = force_projector(np.stack((fx, fy, fz), axis=-1))
-            out = out.astype(np.float32)
+            out = out.astype(ftype)
             return out[..., 0], out[..., 1], out[..., 2]
-        fx = fx.astype(np.float32, copy=True)
-        fy = fy.astype(np.float32, copy=True)
-        fz = fz.astype(np.float32, copy=True)
-        return project_vector_field(
+        fx = fx.astype(ptype, copy=True)
+        fy = fy.astype(ptype, copy=True)
+        fz = fz.astype(ptype, copy=True)
+        out = project_vector_field(
             fx,
             fy,
             fz,
@@ -328,7 +339,9 @@ def shear_fdtd(  # noqa: PLR0912
             poisson_tol,
             poisson_max_iters,
             n_threads=n_threads,
+            dtype=ptype,
         )
+        return tuple(comp.astype(ftype, copy=False) for comp in out)
 
     # Pre-compute Helmholtz projection once for separable forces
     if use_precomputed_projection:
@@ -356,10 +369,10 @@ def shear_fdtd(  # noqa: PLR0912
     has_force_arrays = not use_precomputed_projection
 
     def make_buffers():
-        bufs = [np.empty(slab_shape, dtype=np.float32) for _ in range(4)]
+        bufs = [np.empty(slab_shape, dtype=ftype) for _ in range(4)]
         if has_viscosity:
-            bufs.append(np.empty((slab + 2, ny, nz, 3), dtype=np.float32))
-            bufs.append(np.empty(slab_shape, dtype=np.float32))
+            bufs.append(np.empty((slab + 2, ny, nz, 3), dtype=ftype))
+            bufs.append(np.empty(slab_shape, dtype=ftype))
         return bufs
 
     def laplacian_slab(field, lap, work, two_center):
@@ -636,6 +649,13 @@ def shear_fdtd_jax(  # noqa: PLR0912
     not forward mode. With ``"acc"`` each step of the backward pass solves
     one more Poisson problem.
 
+    ``opts["precision"]`` (``"single"`` or ``"double"``) sets the precision
+    of the time stepping and of the JAX projections. ``"double"`` needs
+    64-bit JAX (``jax.config.update("jax_enable_x64", True)`` before any
+    array is created) and raises a ``ValueError`` otherwise.
+    ``opts["projection_precision"] = "double"`` with single stepping applies
+    to ``projection="numpy"``.
+
     ``opts["checkpoint_every"]`` (a positive int) bounds the memory of
     reverse-mode differentiation. The time loop is divided into segments of
     that many steps, only the state at the start of each segment is stored,
@@ -644,6 +664,11 @@ def shear_fdtd_jax(  # noqa: PLR0912
     the backward pass stores two displacement fields per time step.
     """
     _require_jax()
+    # NumPy scalars are strongly typed: with 64-bit JAX enabled a np.float64 time step
+    # would promote a single-precision run to double.
+    dX, dY, dZ, dT = (  # noqa: N806
+        v if _is_tracer(v) else float(v) for v in (dX, dY, dZ, dT)
+    )
     # Determine grid shape from any provided body-force component
     ref = bx if bx is not None else (by if by is not None else bz)
     if ref is None:
@@ -677,6 +702,8 @@ def shear_fdtd_jax(  # noqa: PLR0912
     else:
         vel_damp = float(vel_damp)
         has_damping = vel_damp > 0.0
+    ftype, ptype = _precision_options(opts, jax_solver=True)
+    jtype = ftype
     poisson_tol = float(opts.get("poisson_tol", 1e-5))
     poisson_max_iters = int(opts.get("poisson_max_iters", 200))
     use_jit = bool(opts.get("jit", True))
@@ -694,7 +721,7 @@ def shear_fdtd_jax(  # noqa: PLR0912
     nx, ny, nz = ref.shape[:3]
     env_t = opts.get("env_t")
     if env_t is not None:
-        env_t_jax = jnp.asarray(env_t, dtype=jnp.float32).ravel()
+        env_t_jax = jnp.asarray(env_t, dtype=jtype).ravel()
         if env_t_jax.shape[0] != n_steps:
             msg = f"env_t length ({env_t_jax.shape[0]}) must equal n_steps ({n_steps})."
             raise ValueError(msg)
@@ -702,24 +729,24 @@ def shear_fdtd_jax(  # noqa: PLR0912
             traced_force = any(_is_tracer(b) for b in (bx, by, bz))
             projection = "jax" if traced_force else "numpy"
         if projection == "numpy":
-            _z3d = np.zeros((nx, ny, nz), dtype=np.float32)
-            bx_3d = _z3d if bx is None else np.asarray(bx, dtype=np.float32)
-            by_3d = _z3d if by is None else np.asarray(by, dtype=np.float32)
-            bz_3d = _z3d if bz is None else np.asarray(bz, dtype=np.float32)
+            _z3d = np.zeros((nx, ny, nz), dtype=ftype)
+            bx_3d = _z3d if bx is None else np.asarray(bx, dtype=ftype)
+            by_3d = _z3d if by is None else np.asarray(by, dtype=ftype)
+            bz_3d = _z3d if bz is None else np.asarray(bz, dtype=ftype)
         else:
-            _z3d = jnp.zeros((nx, ny, nz), dtype=jnp.float32)
-            bx_3d = _z3d if bx is None else jnp.asarray(bx, dtype=jnp.float32)
-            by_3d = _z3d if by is None else jnp.asarray(by, dtype=jnp.float32)
-            bz_3d = _z3d if bz is None else jnp.asarray(bz, dtype=jnp.float32)
+            _z3d = jnp.zeros((nx, ny, nz), dtype=jtype)
+            bx_3d = _z3d if bx is None else jnp.asarray(bx, dtype=jtype)
+            by_3d = _z3d if by is None else jnp.asarray(by, dtype=jtype)
+            bz_3d = _z3d if bz is None else jnp.asarray(bz, dtype=jtype)
         use_precomputed_projection = True
     else:
-        bx = _prepare_body_component_jax(bx, nx, ny, nz, n_steps)
-        by = _prepare_body_component_jax(by, nx, ny, nz, n_steps)
-        bz = _prepare_body_component_jax(bz, nx, ny, nz, n_steps)
+        bx = _prepare_body_component_jax(bx, nx, ny, nz, n_steps, ftype)
+        by = _prepare_body_component_jax(by, nx, ny, nz, n_steps, ftype)
+        bz = _prepare_body_component_jax(bz, nx, ny, nz, n_steps, ftype)
         use_precomputed_projection = False
 
-    rho_field = _prepare_material_field_jax(rho, nx, ny, nz)
-    mu_field = _prepare_material_field_jax(mu, nx, ny, nz)
+    rho_field = _prepare_material_field_jax(rho, nx, ny, nz, ftype)
+    mu_field = _prepare_material_field_jax(mu, nx, ny, nz, ftype)
     mu_over_rho = mu_field / rho_field
     inv_rho = 1.0 / rho_field
 
@@ -727,13 +754,13 @@ def shear_fdtd_jax(  # noqa: PLR0912
     if np.isscalar(eta_field) and not _is_tracer(eta_field):
         eta_scalar = float(eta_field)
         if eta_scalar != 0.0:
-            eta_field = _prepare_material_field_jax(eta_scalar, nx, ny, nz)
+            eta_field = _prepare_material_field_jax(eta_scalar, nx, ny, nz, ftype)
         else:
             eta_field = None
     elif eta_field is None:
         pass
     else:
-        eta_field = _prepare_material_field_jax(eta_field, nx, ny, nz)
+        eta_field = _prepare_material_field_jax(eta_field, nx, ny, nz, ftype)
     if eta_field is not None:
         eta_over_rho = eta_field / rho_field
         has_viscosity = True
@@ -749,11 +776,11 @@ def shear_fdtd_jax(  # noqa: PLR0912
         layout = _absorbing_layout(absorbing, (dX, dY, dZ))
         sig_x, sig_y, sig_z = _absorbing_sigma(absorbing, layout, c_ref)
         sigma = sig_x[:, None, None] + sig_y[None, :, None] + sig_z[None, None, :]
-        keep = (jnp.exp(-sigma * dT) * (1.0 - vel_damp)).astype(jnp.float32)[..., None]
+        keep = (jnp.exp(-sigma * dT) * (1.0 - vel_damp)).astype(jtype)[..., None]
     if absorbing is not None and absorbing["stretch"] > 1.0:
         lap_coefs = [
             (jnp.asarray(c_plus), jnp.asarray(c_minus))
-            for c_plus, c_minus in _stretched_laplacian_coefficients(layout[1])
+            for c_plus, c_minus in _stretched_laplacian_coefficients(layout[1], ftype)
         ]
 
         def laplacian(field):
@@ -774,8 +801,10 @@ def shear_fdtd_jax(  # noqa: PLR0912
     }
     face_form = mu_form != "local"
     if domain is not None:
-        omega_4 = jnp.asarray(domain["omega"][..., None], dtype=jnp.float32)
-        normals_4 = None if domain["normals"] is None else jnp.asarray(domain["normals"])
+        omega_4 = jnp.asarray(domain["omega"][..., None], dtype=jtype)
+        normals_4 = None
+        if domain["normals"] is not None:
+            normals_4 = jnp.asarray(domain["normals"], dtype=jtype)
     if face_form:
         if absorbing is not None and absorbing["stretch"] > 1.0:
             msg = "mu_form other than 'local' is not supported with a stretched absorbing layer."
@@ -795,22 +824,22 @@ def shear_fdtd_jax(  # noqa: PLR0912
             div = stress_divergence(field, faces, spacing, mu_cells=cells, xp=jnp)
             return jnp.pad(div, pad_interior) * inv_rho_4
 
-    u_prev = jnp.zeros((nx, ny, nz, 3), dtype=jnp.float32)
+    u_prev = jnp.zeros((nx, ny, nz, 3), dtype=jtype)
     u_curr = jnp.zeros_like(u_prev)
-    mask_center = jnp.zeros((nx, ny, nz), dtype=jnp.float32).at[1:-1, 1:-1, 1:-1].set(1.0)
+    mask_center = jnp.zeros((nx, ny, nz), dtype=jtype).at[1:-1, 1:-1, 1:-1].set(1.0)
     mask_center_4 = mask_center[..., None]
     dt2 = dT * dT
 
     initial_u = opts.get("initial_u")
     initial_v = opts.get("initial_v")
     if initial_u is not None:
-        initial_u = jnp.asarray(initial_u, dtype=jnp.float32)
+        initial_u = jnp.asarray(initial_u, dtype=jtype)
         if initial_u.shape != (nx, ny, nz, 3):
             msg = "initial_u must match shape (nx,ny,nz,3)"
             raise ValueError(msg)
         u_curr = initial_u * mask_center_4
     if initial_v is not None:
-        initial_v = jnp.asarray(initial_v, dtype=jnp.float32)
+        initial_v = jnp.asarray(initial_v, dtype=jtype)
         if initial_v.shape != (nx, ny, nz, 3):
             msg = "initial_v must match shape (nx,ny,nz,3)"
             raise ValueError(msg)
@@ -822,9 +851,12 @@ def shear_fdtd_jax(  # noqa: PLR0912
             (nx, ny, nz),
             (dX, dY, dZ),
             projector_args["domain"],
-            max(projector_args["tol"], float(opts.get("projection_tol_jax", 1e-6))),
+            projector_args["tol"]
+            if jtype is np.float64
+            else max(projector_args["tol"], float(opts.get("projection_tol_jax", 1e-6))),
             projector_args["max_iters"],
             projector_args["precondition"],
+            jtype,
         )
 
     def project_in_domain(fx_in, fy_in, fz_in):
@@ -837,23 +869,24 @@ def shear_fdtd_jax(  # noqa: PLR0912
             out = DomainProjector((nx, ny, nz), (dX, dY, dZ), **projector_args)(
                 np.stack((bx_3d, by_3d, bz_3d), axis=-1)
             )
-            fx0, fy0, fz0 = (jnp.asarray(out[..., a], dtype=jnp.float32) for a in range(3))
+            fx0, fy0, fz0 = (jnp.asarray(out[..., a], dtype=jtype) for a in range(3))
         elif force_projection == "domain" and projection == "jax":
             fx0, fy0, fz0 = project_in_domain(bx_3d, by_3d, bz_3d)
         elif projection == "numpy":
             fx0_np, fy0_np, fz0_np = project_vector_field(
-                bx_3d,
-                by_3d,
-                bz_3d,
+                bx_3d.astype(ptype),
+                by_3d.astype(ptype),
+                bz_3d.astype(ptype),
                 dX,
                 dY,
                 dZ,
                 poisson_tol,
                 poisson_max_iters,
+                dtype=ptype,
             )
-            fx0 = jnp.asarray(fx0_np)
-            fy0 = jnp.asarray(fy0_np)
-            fz0 = jnp.asarray(fz0_np)
+            fx0 = jnp.asarray(fx0_np, dtype=jtype)
+            fy0 = jnp.asarray(fy0_np, dtype=jtype)
+            fz0 = jnp.asarray(fz0_np, dtype=jtype)
         elif projection == "jax":
             fx0, fy0, fz0 = project_vector_field_jax(
                 bx_3d,
@@ -864,6 +897,7 @@ def shear_fdtd_jax(  # noqa: PLR0912
                 dZ,
                 poisson_tol,
                 poisson_max_iters,
+                dtype=jtype,
             )
         else:
             fx0, fy0, fz0 = bx_3d * mask_center, by_3d * mask_center, bz_3d * mask_center
@@ -912,7 +946,7 @@ def shear_fdtd_jax(  # noqa: PLR0912
         if return_traces:
             traces_t = u_next[ix, iy, iz, 2]
         else:
-            traces_t = jnp.zeros((0,), dtype=jnp.float32)
+            traces_t = jnp.zeros((0,), dtype=jtype)
         return u_next, traces_t
 
     def _fdtd_core(u_prev_s, u_curr_s, fx, fy, fz):
@@ -954,7 +988,7 @@ def shear_fdtd_jax(  # noqa: PLR0912
         if return_traces:
             traces_t = u_next[ix, iy, iz, 2]
         else:
-            traces_t = jnp.zeros((0,), dtype=jnp.float32)
+            traces_t = jnp.zeros((0,), dtype=jtype)
         return u_next, traces_t
 
     def _project_step(fx_in, fy_in, fz_in):
@@ -972,6 +1006,7 @@ def shear_fdtd_jax(  # noqa: PLR0912
             dZ,
             poisson_tol,
             poisson_max_iters,
+            dtype=jtype,
         )
 
     def _force_at(idx):
@@ -1185,8 +1220,12 @@ def project_vector_field(
     tol,
     max_iters,
     n_threads=None,
+    dtype=np.float32,
 ):
     """Project a vector field to be divergence-free (Helmholtz decomposition).
+
+    ``dtype`` is the precision of the divergence, of the gradient and of the
+    result. The Poisson solve itself is always in double precision.
 
     The field is restricted to the interior (zeroed on the one-voxel boundary
     layer) *before* its divergence is taken, so that the divergence the
@@ -1196,11 +1235,11 @@ def project_vector_field(
     whenever the input is non-zero on the boundary layer.
     """
     nx, ny, nz = fx.shape
-    mask_center = np.zeros((nx, ny, nz), dtype=np.float32)
+    mask_center = np.zeros((nx, ny, nz), dtype=dtype)
     mask_center[1:-1, 1:-1, 1:-1] = 1.0
-    fx = fx.astype(np.float32, copy=False) * mask_center
-    fy = fy.astype(np.float32, copy=False) * mask_center
-    fz = fz.astype(np.float32, copy=False) * mask_center
+    fx = fx.astype(dtype, copy=False) * mask_center
+    fy = fy.astype(dtype, copy=False) * mask_center
+    fz = fz.astype(dtype, copy=False) * mask_center
 
     div_f = divergence_center(fx, fy, fz, dX, dY, dZ)
     div_f *= mask_center
@@ -1280,16 +1319,16 @@ def _is_tracer(x):
     return _HAS_JAX and isinstance(x, jax.core.Tracer)
 
 
-def _prepare_body_component_jax(comp, nx, ny, nz, n_steps):
+def _prepare_body_component_jax(comp, nx, ny, nz, n_steps, dtype=np.float32):
     _require_jax()
     if comp is None:
-        return jnp.zeros((nx, ny, nz, n_steps), dtype=jnp.float32)
+        return jnp.zeros((nx, ny, nz, n_steps), dtype=dtype)
     if _is_tracer(comp):
-        comp = jnp.asarray(comp, dtype=jnp.float32)
+        comp = jnp.asarray(comp, dtype=dtype)
         if comp.ndim == 3:
             comp = jnp.repeat(comp[..., None], n_steps, axis=3)
     else:
-        comp = np.asarray(comp, dtype=np.float32)
+        comp = np.asarray(comp, dtype=dtype)
         if comp.ndim == 3:
             comp = np.repeat(comp[..., np.newaxis], n_steps, axis=3)
     if comp.ndim != 4 or comp.shape != (nx, ny, nz, n_steps):
@@ -1298,16 +1337,16 @@ def _prepare_body_component_jax(comp, nx, ny, nz, n_steps):
     return jnp.asarray(comp)
 
 
-def _prepare_material_field_jax(field, nx, ny, nz):
+def _prepare_material_field_jax(field, nx, ny, nz, dtype=np.float32):
     _require_jax()
     if _is_tracer(field):
-        field = jnp.asarray(field, dtype=jnp.float32)
+        field = jnp.asarray(field, dtype=dtype)
         if field.ndim == 0:
             return jnp.broadcast_to(field, (nx, ny, nz))
     elif np.isscalar(field):
-        return jnp.full((nx, ny, nz), float(field), dtype=jnp.float32)
+        return jnp.full((nx, ny, nz), float(field), dtype=dtype)
     else:
-        field = jnp.asarray(np.asarray(field, dtype=np.float32))
+        field = jnp.asarray(np.asarray(field, dtype=dtype))
     if field.shape != (nx, ny, nz):
         msg = "Material field has incompatible shape."
         raise ValueError(msg)
@@ -1454,6 +1493,7 @@ def project_vector_field_jax(
     dZ,
     tol,
     max_iters,
+    dtype=np.float32,
 ):
     """Project a vector field to be divergence-free (JAX).
 
@@ -1462,10 +1502,10 @@ def project_vector_field_jax(
     """
     _require_jax()
     nx, ny, nz = fx.shape
-    mask_center = jnp.zeros((nx, ny, nz), dtype=jnp.float32).at[1:-1, 1:-1, 1:-1].set(1.0)
-    fx = jnp.asarray(fx, dtype=jnp.float32) * mask_center
-    fy = jnp.asarray(fy, dtype=jnp.float32) * mask_center
-    fz = jnp.asarray(fz, dtype=jnp.float32) * mask_center
+    mask_center = jnp.zeros((nx, ny, nz), dtype=dtype).at[1:-1, 1:-1, 1:-1].set(1.0)
+    fx = jnp.asarray(fx, dtype=dtype) * mask_center
+    fy = jnp.asarray(fy, dtype=dtype) * mask_center
+    fz = jnp.asarray(fz, dtype=dtype) * mask_center
 
     div_f = divergence_center_jax(fx, fy, fz, dX, dY, dZ) * mask_center
 
@@ -1965,7 +2005,7 @@ class DomainProjector:
         return f - self.div_adjoint(pressure)
 
 
-def _projector_symbol_inverse(shape, spacing, xp=np):
+def _projector_symbol_inverse(shape, spacing):
     """Pseudo-inverse of the symbol of ``D D^T`` (central differences) on the periodic box."""
     lam = 0.0
     for axis, (n, d) in enumerate(zip(shape, spacing, strict=True)):
@@ -1973,12 +2013,11 @@ def _projector_symbol_inverse(shape, spacing, xp=np):
         view = [1, 1, 1]
         view[axis] = -1
         lam = lam + (np.sin(2.0 * np.pi * freq) ** 2 / d**2).reshape(view)
-    inv = np.where(lam > 1e-9 * lam.max(), 1.0 / np.where(lam > 0, lam, 1.0), 0.0)
-    return xp.asarray(inv, dtype=xp.float64 if xp is np else xp.float32)
+    return np.where(lam > 1e-9 * lam.max(), 1.0 / np.where(lam > 0, lam, 1.0), 0.0)
 
 
-def _domain_projector_jax(shape, spacing, domain, tol, max_iters, precondition):
-    """JAX version of :class:`DomainProjector`, in single precision.
+def _domain_projector_jax(shape, spacing, domain, tol, max_iters, precondition, dtype=np.float32):
+    """JAX version of :class:`DomainProjector`, in the precision ``dtype``.
 
     Returns ``project(f)`` giving ``P f`` for ``f`` of shape (nx, ny, nz, 3).
     It is differentiable in reverse mode: the projector is self-adjoint, so
@@ -1994,11 +2033,15 @@ def _domain_projector_jax(shape, spacing, domain, tol, max_iters, precondition):
     else:
         omega_np = np.asarray(domain, dtype=bool) & interior
         support_np = _dilate(omega_np)
-    omega = jnp.asarray(omega_np, dtype=jnp.float32)
-    support = jnp.asarray(support_np, dtype=jnp.float32)
-    symbol_inv = _projector_symbol_inverse(shape, spacing, xp=jnp) if precondition else None
+    omega = jnp.asarray(omega_np, dtype=dtype)
+    support = jnp.asarray(support_np, dtype=dtype)
+    symbol_inv = (
+        jnp.asarray(_projector_symbol_inverse(shape, spacing), dtype=dtype)
+        if precondition
+        else None
+    )
     h_min = min(spacing)
-    level = max(tol * 1e-6, 10 * float(np.finfo(np.float32).eps))
+    level = max(tol * 1e-6, 10 * float(np.finfo(dtype).eps))
 
     def div(f):
         g = f * omega[..., None]
@@ -2066,6 +2109,30 @@ def _domain_projector_jax(shape, spacing, domain, tol, max_iters, precondition):
 
     project.defvjp(project_fwd, project_bwd)
     return project
+
+
+def _precision_options(opts, *, jax_solver=False):
+    """Return the dtypes of the time stepping and of the projection."""
+    names = {"single": np.float32, "double": np.float64}
+    precision = opts.get("precision", "single")
+    if precision not in names:
+        msg = "opts['precision'] must be 'single' or 'double'."
+        raise ValueError(msg)
+    projection = opts.get("projection_precision", precision)
+    if projection not in names:
+        msg = "opts['projection_precision'] must be 'single' or 'double'."
+        raise ValueError(msg)
+    if precision == "double" and projection == "single":
+        msg = "opts['projection_precision'] = 'single' is not available with double stepping."
+        raise ValueError(msg)
+    if jax_solver and precision == "double" and not jax.config.jax_enable_x64:
+        msg = (
+            "opts['precision'] = 'double' needs 64-bit JAX. Call "
+            "jax.config.update('jax_enable_x64', True) before any JAX array is created, "
+            "or set the environment variable JAX_ENABLE_X64=1."
+        )
+        raise ValueError(msg)
+    return names[precision], names[projection]
 
 
 def _incompressible_options(opts, domain):
@@ -2463,7 +2530,7 @@ def _absorbing_sigma(spec, layout, c_ref):
     return tuple(out)
 
 
-def _stretched_laplacian_coefficients(widths):
+def _stretched_laplacian_coefficients(widths, dtype=np.float32):
     """Second-difference weights on the graded grid, for interior nodes only.
 
     Along an axis with centre-to-centre distances ``d_minus`` and ``d_plus``
@@ -2477,8 +2544,8 @@ def _stretched_laplacian_coefficients(widths):
     for width in widths:
         dist = 0.5 * (width[1:] + width[:-1])
         d_minus, d_plus = dist[:-1], dist[1:]
-        c_plus = (2.0 / ((d_minus + d_plus) * d_plus)).astype(np.float32)
-        c_minus = (2.0 / ((d_minus + d_plus) * d_minus)).astype(np.float32)
+        c_plus = (2.0 / ((d_minus + d_plus) * d_plus)).astype(dtype)
+        c_minus = (2.0 / ((d_minus + d_plus) * d_minus)).astype(dtype)
         out.append((c_plus, c_minus))
     return out
 
@@ -2579,10 +2646,10 @@ def hann1d(n):
     return np.hanning(n).astype(np.float32)
 
 
-def _prepare_body_component(comp, nx, ny, nz, n_steps):
+def _prepare_body_component(comp, nx, ny, nz, n_steps, dtype=np.float32):
     if comp is None:
-        return np.zeros((nx, ny, nz, n_steps), dtype=np.float32)
-    comp = np.asarray(comp, dtype=np.float32)
+        return np.zeros((nx, ny, nz, n_steps), dtype=dtype)
+    comp = np.asarray(comp, dtype=dtype)
     if comp.ndim == 3:
         comp = np.repeat(comp[..., np.newaxis], n_steps, axis=3)
     if comp.ndim != 4 or comp.shape != (nx, ny, nz, n_steps):
@@ -2591,10 +2658,10 @@ def _prepare_body_component(comp, nx, ny, nz, n_steps):
     return comp
 
 
-def _prepare_material_field(field, nx, ny, nz):
+def _prepare_material_field(field, nx, ny, nz, dtype=np.float32):
     if np.isscalar(field):
-        return np.full((nx, ny, nz), float(field), dtype=np.float32)
-    field = np.asarray(field, dtype=np.float32)
+        return np.full((nx, ny, nz), float(field), dtype=dtype)
+    field = np.asarray(field, dtype=dtype)
     if field.shape != (nx, ny, nz):
         msg = "Material field has incompatible shape."
         raise ValueError(msg)

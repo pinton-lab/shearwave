@@ -112,6 +112,13 @@ the interface and the pressure transmits the normal stress. The fluid
 displacement itself has odd-even content and should be excluded from strain
 metrics. See `validation/FLUID_REGIONS.md`.
 
+## Precision (NumPy and JAX solvers)
+
+`opts["precision"] = "double"` runs the time stepping in double precision
+(default `"single"`). In JAX it needs `jax.config.update("jax_enable_x64",
+True)`. `opts["projection_precision"]` sets the precision of the force
+projection separately. See `validation/PRECISION.md`.
+
 ## Absorbing layer (NumPy and JAX solvers)
 
 The box walls are clamped. `opts["absorbing"]` adds a layer next to the walls
