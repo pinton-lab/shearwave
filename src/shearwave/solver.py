@@ -85,6 +85,21 @@ def shear_fdtd(  # noqa: PLR0912
           - absorbing (None) - opt-in absorbing layer on the box faces, see
             :func:`absorbing_layer`. None (default) leaves the scheme
             unchanged.
+          - mu_form ("local") - form of the elastic and viscous terms for
+            non-uniform mu and eta. "local" (default) is mu * laplace(u),
+            the scheme as before. "conservative" is div(mu grad u) and
+            "symmetric" is div(mu (grad u + grad u^T)), both with mu and
+            eta averaged to the cell faces, see :func:`stress_divergence`.
+            For uniform mu "conservative" equals "local" up to rounding,
+            and so does "symmetric" when the displacement is discretely
+            divergence-free. "symmetric" without a projection of the
+            acceleration is an elastic solid with zero Poisson ratio, so
+            it also carries a compressional wave at sqrt(2) times the
+            shear speed. Its stability limit equals that of "local" for
+            uniform mu. For non-uniform mu a time step smaller by a factor
+            sqrt(2) is always sufficient.
+          - face_average ("harmonic") - "harmonic" or "arithmetic" average
+            of mu and eta at the cell faces, for the two forms above.
           - verbose (False)
           - progress_every (max(1, n_steps//10))
     callback : callable(it, u_center), optional
@@ -188,6 +203,37 @@ def shear_fdtd(  # noqa: PLR0912
     else:
         eta_over_rho = None
         has_viscosity = False
+
+    mu_form, face_average = _mu_form_options(opts)
+    face_form = mu_form != "local"
+    if face_form:
+        if stretched:
+            msg = "mu_form other than 'local' is not supported with a stretched absorbing layer."
+            raise ValueError(msg)
+        spacing = (dX, dY, dZ)
+        symmetric = mu_form == "symmetric"
+        mu_faces = face_average_fields(mu_field, face_average)
+        eta_faces = face_average_fields(eta_field, face_average) if has_viscosity else None
+        mu_cross = eta_cross = None
+        if symmetric:
+            mu_cross = cross_term_modulus(mu_field, mu_faces, face_average)
+            if has_viscosity:
+                eta_cross = cross_term_modulus(eta_field, eta_faces, face_average)
+
+        def stress_slab(field, a, i0, i1, faces, cells):
+            """div(stress) / rho on the planes i0 .. i1-1; ``field`` holds the planes from ``a``.
+
+            The symmetric form needs two planes on each side, except at a wall.
+            """
+            b = a + field.shape[0]
+            lo, hi = (max(i0 - 2, a), min(i1 + 2, b)) if symmetric else (i0 - 1, i1 + 1)
+            div = stress_divergence(
+                field[lo - a : hi - a],
+                [f[lo : hi - (axis == 0)] for axis, f in enumerate(faces)],
+                spacing,
+                mu_cells=None if cells is None else cells[lo:hi],
+            )
+            return div[i0 - lo - 1 : i1 - lo - 1]
 
     # Cell-centered displacement history (central difference scheme)
     u_prev = np.zeros((nx, ny, nz, 3), dtype=np.float32)
@@ -302,7 +348,7 @@ def shear_fdtd(  # noqa: PLR0912
         np.multiply(work, czm, out=work)
         np.subtract(lap, work, out=lap)
 
-    def update_planes(task):
+    def update_planes(task):  # noqa: PLR0912
         """Advance the interior planes ``lo .. hi-1`` by one step into ``u_next``."""
         (lo, hi), bufs = task
         for i0 in range(lo, hi, slab):
@@ -320,12 +366,18 @@ def shear_fdtd(  # noqa: PLR0912
             else:
                 np.multiply(f0[i0 - 1 : i1 - 1], step_force[0], out=accel)
             np.multiply(accel, inv_rho_i[i0 - 1 : i1 - 1], out=accel)
-            if stretched:
+            if face_form:
+                # accel += div(stress(u)) / rho, with mu at the cell faces
+                lap[...] = stress_slab(u_curr, 0, i0, i1, mu_faces, mu_cross)
+                np.multiply(lap, inv_rho_i[i0 - 1 : i1 - 1], out=lap)
+                np.multiply(u_curr_s[c], 2.0, out=two_u)
+            elif stretched:
                 laplacian_slab_stretched(u_curr_s, lap, work, i0, i1)
                 np.multiply(u_curr_s[c], 2.0, out=two_u)
+                np.multiply(lap, mu_over_rho_i[i0 - 1 : i1 - 1], out=lap)
             else:
                 laplacian_slab(u_curr_s, lap, work, two_u)
-            np.multiply(lap, mu_over_rho_i[i0 - 1 : i1 - 1], out=lap)
+                np.multiply(lap, mu_over_rho_i[i0 - 1 : i1 - 1], out=lap)
             np.add(lap, accel, out=accel)
 
             if has_viscosity:
@@ -334,11 +386,21 @@ def shear_fdtd(  # noqa: PLR0912
                 np.subtract(u_curr_s, u_prev_s, out=vel)
                 np.divide(vel, dT, out=vel)
                 # ``two_u`` is still needed, so ``2 * vel`` goes to a spare array
-                if stretched:
+                if face_form:
+                    if symmetric:
+                        # two planes of velocity on each side, except at a wall
+                        a, b = max(i0 - 2, 0), min(i1 + 2, nx)
+                        vel = (u_curr[a:b] - u_prev[a:b]) / dT
+                    else:
+                        a = i0 - 1
+                    lap[...] = stress_slab(vel, a, i0, i1, eta_faces, eta_cross)
+                    np.multiply(lap, inv_rho_i[i0 - 1 : i1 - 1], out=lap)
+                elif stretched:
                     laplacian_slab_stretched(vel, lap, work, i0, i1)
+                    np.multiply(lap, eta_over_rho_i[i0 - 1 : i1 - 1], out=lap)
                 else:
                     laplacian_slab(vel, lap, work, bufs[5][:m])
-                np.multiply(lap, eta_over_rho_i[i0 - 1 : i1 - 1], out=lap)
+                    np.multiply(lap, eta_over_rho_i[i0 - 1 : i1 - 1], out=lap)
                 np.add(accel, lap, out=accel)
 
             # u_next = 2 u_curr - u_prev + dt^2 accel
@@ -469,6 +531,10 @@ def shear_fdtd_jax(  # noqa: PLR0912
     the damping scales with the mean shear speed, so it depends on ``mu`` and
     ``rho``. Pass ``sigma_max`` or ``c_ref`` to remove that dependence.
 
+    ``opts["mu_form"]`` (``"local"``, ``"conservative"`` or ``"symmetric"``)
+    and ``opts["face_average"]`` act as in :func:`shear_fdtd`. They are
+    differentiable with respect to ``mu`` and ``eta``.
+
     ``opts["checkpoint_every"]`` (a positive int) bounds the memory of
     reverse-mode differentiation. The time loop is divided into segments of
     that many steps, only the state at the start of each segment is stored,
@@ -596,6 +662,28 @@ def shear_fdtd_jax(  # noqa: PLR0912
         def laplacian(field):
             return laplacian_center_jax(field, dX, dY, dZ)
 
+    mu_form, face_average = _mu_form_options(opts)
+    face_form = mu_form != "local"
+    if face_form:
+        if absorbing is not None and absorbing["stretch"] > 1.0:
+            msg = "mu_form other than 'local' is not supported with a stretched absorbing layer."
+            raise ValueError(msg)
+        spacing = (dX, dY, dZ)
+        symmetric = mu_form == "symmetric"
+        mu_faces = face_average_fields(mu_field, face_average, xp=jnp)
+        eta_faces = face_average_fields(eta_field, face_average, xp=jnp) if has_viscosity else None
+        mu_cross = eta_cross = None
+        if symmetric:
+            mu_cross = cross_term_modulus(mu_field, mu_faces, face_average, xp=jnp)
+            if has_viscosity:
+                eta_cross = cross_term_modulus(eta_field, eta_faces, face_average, xp=jnp)
+        pad_interior = ((1, 1), (1, 1), (1, 1), (0, 0))
+        inv_rho_4 = inv_rho[..., None]
+
+        def stress_term(field, faces, cells):
+            div = stress_divergence(field, faces, spacing, mu_cells=cells, xp=jnp)
+            return jnp.pad(div, pad_interior) * inv_rho_4
+
     u_prev = jnp.zeros((nx, ny, nz, 3), dtype=jnp.float32)
     u_curr = jnp.zeros_like(u_prev)
     mask_center = jnp.zeros((nx, ny, nz), dtype=jnp.float32).at[1:-1, 1:-1, 1:-1].set(1.0)
@@ -669,7 +757,28 @@ def shear_fdtd_jax(  # noqa: PLR0912
     else:
         ix = iy = iz = None
 
+    def _fdtd_core_faces(u_prev_s, u_curr_s, fx, fy, fz):
+        """One step with mu and eta at the cell faces (opts["mu_form"])."""
+        force = jnp.stack((fx, fy, fz), axis=-1)
+        accel = stress_term(u_curr_s, mu_faces, mu_cross) + force * inv_rho_4
+        if has_viscosity:
+            vel_curr = ((u_curr_s - u_prev_s) / dT) * mask_center_4
+            accel = accel + stress_term(vel_curr, eta_faces, eta_cross)
+        u_next = 2.0 * u_curr_s - u_prev_s + dt2 * accel
+        if absorbing is not None:
+            u_next = u_curr_s + keep * (u_next - u_curr_s)
+        elif has_damping:
+            u_next = u_curr_s + (1.0 - vel_damp) * (u_next - u_curr_s)
+        u_next = u_next * mask_center_4
+        if return_traces:
+            traces_t = u_next[ix, iy, iz, 2]
+        else:
+            traces_t = jnp.zeros((0,), dtype=jnp.float32)
+        return u_next, traces_t
+
     def _fdtd_core(u_prev_s, u_curr_s, fx, fy, fz):
+        if face_form:
+            return _fdtd_core_faces(u_prev_s, u_curr_s, fx, fy, fz)
         lap_u_x = laplacian(u_curr_s[..., 0])
         lap_u_y = laplacian(u_curr_s[..., 1])
         lap_u_z = laplacian(u_curr_s[..., 2])
@@ -1528,6 +1637,143 @@ def _split_range(start, stop, n_parts):
 _ABSORBING_FACES = ("x-", "x+", "y-", "y+", "z-", "z+")
 _ABSORBING_PROFILES = {"linear": 1.0, "quadratic": 2.0, "cubic": 3.0}
 _ABSORBING_KEYS = {"thickness", "faces", "profile", "stretch", "reflection", "sigma_max", "c_ref"}
+
+
+def _mu_form_options(opts):
+    mu_form = opts.get("mu_form", "local")
+    if mu_form not in {"local", "conservative", "symmetric"}:
+        msg = "opts['mu_form'] must be 'local', 'conservative' or 'symmetric'."
+        raise ValueError(msg)
+    face_average = opts.get("face_average", "harmonic")
+    if face_average not in {"harmonic", "arithmetic"}:
+        msg = "opts['face_average'] must be 'harmonic' or 'arithmetic'."
+        raise ValueError(msg)
+    return mu_form, face_average
+
+
+def face_average_fields(field, average="harmonic", xp=np):
+    """Average a cell-centered field to the faces between neighbouring cells.
+
+    Returns three arrays of shapes ``(nx-1, ny, nz)``, ``(nx, ny-1, nz)`` and
+    ``(nx, ny, nz-1)``. The harmonic average ``2ab/(a+b)`` is the effective
+    modulus of two half cells in series, and it is zero when either cell has a
+    zero value, so that no shear stress crosses the face of a fluid cell. The
+    arithmetic average is ``(a+b)/2``.
+    """
+    faces = []
+    for axis in range(3):
+        lo = [slice(None)] * 3
+        hi = [slice(None)] * 3
+        lo[axis], hi[axis] = slice(None, -1), slice(1, None)
+        a, b = field[tuple(lo)], field[tuple(hi)]
+        if average == "arithmetic":
+            faces.append(0.5 * (a + b))
+        else:
+            total = a + b
+            safe = xp.where(total > 0, total, 1.0)
+            faces.append(xp.where(total > 0, 2.0 * a * b / safe, 0.0))
+    return faces
+
+
+def cross_term_modulus(field, mu_faces, average="harmonic", xp=np):
+    """Cell values of the modulus for the grad-div part of the symmetric form.
+
+    The symmetric operator of :func:`stress_divergence` is negative
+    semi-definite when this value does not exceed the mean of the face values
+    on any pair of opposite faces. With the arithmetic face average the cell
+    value itself satisfies this. With the harmonic average the smallest of the
+    six face values is used. That value is zero in a fluid cell and in the
+    solid cells next to it, and it differs from the cell value by a term of
+    first order in the grid spacing where the modulus has a gradient.
+    """
+    if average == "arithmetic":
+        return field
+    big = xp.max(field)
+    out = field
+    for axis in range(3):
+        pad = [(0, 0)] * 3
+        pad[axis] = (0, 1)
+        out = xp.minimum(out, xp.pad(mu_faces[axis], pad, constant_values=big))
+        pad[axis] = (1, 0)
+        out = xp.minimum(out, xp.pad(mu_faces[axis], pad, constant_values=big))
+    return out
+
+
+def stress_divergence(u, mu_faces, spacing, *, mu_cells=None, xp=np):
+    """Divergence of the shear stress with the modulus given at the cell faces.
+
+    Without ``mu_cells`` the result is ``div(mu grad u)`` for each component.
+    The gradient across a face is the difference of the two neighbouring
+    cells, so for uniform ``mu`` this is ``mu`` times the 7-point Laplacian.
+
+    With ``mu_cells`` the result is ``div(mu (grad u + grad u^T))``, the
+    divergence of the deviatoric stress ``2 mu eps``. The additional part,
+    ``d_j (mu d_i u_j)`` summed over ``j``, uses central differences at the
+    cell centres for both derivatives, with the modulus ``mu_cells``, see
+    :func:`cross_term_modulus`. These are the differences of
+    :func:`divergence_center` and :func:`gradient_center`, so for a uniform
+    modulus the additional part is the discrete gradient of the discrete
+    divergence, and it vanishes for a field that
+    :func:`project_vector_field` has made divergence-free. The operator is
+    self-adjoint for fields that are zero on the walls.
+
+    Parameters
+    ----------
+    u : array (n0, ny, nz, 3)
+        Displacement (or velocity) including one layer of cells around the
+        cells where the result is wanted.
+    mu_faces : sequence of three arrays
+        Face values as returned by :func:`face_average_fields` for the same
+        cells, shapes ``(n0-1, ny, nz)``, ``(n0, ny-1, nz)``, ``(n0, ny, nz-1)``.
+    spacing : (dX, dY, dZ)
+    mu_cells : array (n0, ny, nz), optional
+        Selects the symmetric form.
+    xp : module
+        ``numpy`` or ``jax.numpy``.
+
+    Returns
+    -------
+    array (n0-2, ny-2, nz-2, 3)
+        With ``mu_cells`` the outer layer of ``u`` must be a clamped wall
+        (zero values). Next to an outer layer that is not a wall, the first
+        layer of the result is not valid and must be discarded.
+
+    """
+    interior = slice(1, -1)
+    out = None
+    for j in range(3):
+        d_j = spacing[j]
+        hi = [slice(None)] * 4
+        lo = [slice(None)] * 4
+        hi[j], lo[j] = slice(1, None), slice(None, -1)
+        hi, lo = tuple(hi), tuple(lo)
+        flux = mu_faces[j][..., None] * ((u[hi] - u[lo]) / d_j)  # mu d_j u_i on the j-faces
+        div = (flux[hi] - flux[lo]) / d_j  # cells 1 .. n-2 along j
+        crop = [interior] * 3 + [slice(None)]
+        crop[j] = slice(None)
+        div = div[tuple(crop)]
+        out = div if out is None else out + div
+    if mu_cells is None:
+        return out
+
+    def central(field, axis):
+        """Central difference along ``axis``, zero on the outer layer."""
+        up = [slice(None)] * 3
+        dn = [slice(None)] * 3
+        up[axis], dn[axis] = slice(2, None), slice(None, -2)
+        pad = [(0, 0)] * 3
+        pad[axis] = (1, 1)
+        return xp.pad((field[tuple(up)] - field[tuple(dn)]) / (2.0 * spacing[axis]), pad)
+
+    inner = (interior,) * 3
+    extra = []
+    for i in range(3):
+        total = None
+        for j in range(3):
+            term = central(mu_cells * central(u[..., j], i), j)[inner]
+            total = term if total is None else total + term
+        extra.append(total)
+    return out + xp.stack(extra, axis=-1)
 
 
 def _absorbing_spec(spec, shape):  # noqa: PLR0912

@@ -78,6 +78,14 @@ grad_mu = jax.grad(loss)(mu)  # same shape as mu
   truncation error, so use a tight `poisson_tol` and enough
   `poisson_max_iters` when the force gradient matters.
 
+## Non-uniform shear modulus (NumPy and JAX solvers)
+
+By default the elastic term is `mu * laplace(u)` with the local `mu`, which is
+exact for uniform `mu` but gives wrong reflection at a change of `mu`.
+`opts["mu_form"] = "conservative"` uses `div(mu grad u)` and `"symmetric"` uses
+`div(mu (grad u + grad u^T))`, with `mu` and `eta` averaged to the cell faces
+(`opts["face_average"]`, harmonic by default). See `validation/VARIABLE_MU.md`.
+
 ## Absorbing layer (NumPy and JAX solvers)
 
 The box walls are clamped. `opts["absorbing"]` adds a layer next to the walls
